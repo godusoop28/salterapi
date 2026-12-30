@@ -35,6 +35,7 @@ src/main/java/mx/salter/api/
   sender/      remitentes (clientes empresariales)
   preparation/ manifiestos en preparación desde Excel (guardado automático, guías a mano, confirmación)
   recipient/   destinatarios, búsqueda sin acentos, duplicados, importación Excel/CSV
+  catalog/     turnos, conceptos y códigos postales (datos de GeoNames, https://www.geonames.org, CC BY 4.0)
   catalog/     turnos, conceptos de mercancía, configuración, folios consecutivos
   guide/       guías, partidas, máquina de estados, historial, alcance, PDF
   manifest/    manifiestos por ruta, Viaja/No viaja, cierre, autorización, despacho (salida), PDF

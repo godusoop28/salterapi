@@ -207,7 +207,7 @@ public class PreparationService {
                 Text.truncate(g.route(), 20), sub, sub == null ? null : RecipientDtos.plazaOf(sub),
                 g.types().stream().map(t -> new Item(Text.truncate(t.name(), 60), t.quantity())).toList(),
                 g.packageLines().stream().map(l -> new CommitPackage(Text.truncate(l.lpn(), 60), Text.truncate(l.type(), 60),
-                        Text.truncate(l.order(), 40))).toList(), null, false, null));
+                        Text.truncate(l.order(), 40))).toList(), null, false, null, null));
         row.setOrigin(new Origin(g.packages(), g.types(), g.orders(), g.addressText(), g.matchType(),
                 g.suggestions().stream().map(RecipientDto::id).toList(), g.branch(), g.branchCount(), warnings, g.notes()));
         return row;
@@ -474,7 +474,7 @@ public class PreparationService {
                 d.subRoute(), d.destinationCode() != null ? d.destinationCode() : p.getDefaultDestination(), p.getShippingRoute().getId(),
                 d.routeChangeReason() != null ? d.routeChangeReason() : p.getRouteChangeReason(),
                 d.items().stream().map(i -> new CommitItem(i.type(), i.quantity())).toList(),
-                p.isKeepLpn() ? d.packages() : null, Text.truncate(Text.trimToNull(Text.join(d.notes(), fileNotes)), 1000), d.allowDuplicateOrder());
+                p.isKeepLpn() ? d.packages() : null, Text.truncate(Text.trimToNull(Text.join(d.notes(), fileNotes)), 1000), d.allowDuplicateOrder(), d.branchOfId());
     }
 
     // ───────────────────────── Internos ─────────────────────────
@@ -540,8 +540,9 @@ public class PreparationService {
     }
 
     private void apply(ManifestPreparation p, PreparationRow row, RowRequest req) {
-        if (req.recipientId() != null) {
-            Recipient r = recipientService.requireAccessible(req.recipientId());
+        Long catalogId = req.recipientId() != null ? req.recipientId() : req.branchOfId();
+        if (catalogId != null) {
+            Recipient r = recipientService.requireAccessible(catalogId);
             if (!r.getSender().getId().equals(p.getSender().getId())) {
                 throw ApiException.business("RECIPIENT_SENDER_MISMATCH", "El cliente no pertenece al remitente de la preparación.");
             }
@@ -555,7 +556,7 @@ public class PreparationService {
                 RecipientDtos.normalizeSubRoute(req.subRoute()), dest == null ? null : dest.toUpperCase(),
                 req.items() == null ? List.of() : req.items().stream().map(i -> new Item(i.type().trim(), i.quantity())).toList(),
                 old == null ? List.of() : old.packages(), Text.trimToNull(req.notes()), req.allowDuplicateOrder(),
-                old == null ? null : old.routeChangeReason()));
+                old == null ? null : old.routeChangeReason(), req.recipientId() == null ? req.branchOfId() : null));
     }
 
     private static void requireCompleteManual(PreparationRow row) {
@@ -676,7 +677,7 @@ public class PreparationService {
                     r.getRecipientId() == null ? null : catalog.get(r.getRecipientId()), d.clientName(), d.address(), d.orders(), d.route(),
                     d.subRoute(), d.destinationCode(), d.items(), d.packages(), d.notes(), d.allowDuplicateOrder(), o,
                     o == null ? List.of() : o.suggestionIds().stream().map(catalog::get).filter(Objects::nonNull).toList(),
-                    issues.get(r.getId()), warnings, r.getGuideId(), r.getGuideId() == null ? null : folios.get(r.getGuideId())));
+                    issues.get(r.getId()), warnings, r.getGuideId(), r.getGuideId() == null ? null : folios.get(r.getGuideId()), d.branchOfId()));
         }
         int batchOriginal = family.stream().flatMap(x -> x.getRows().stream()).filter(r -> r.getOrigin() != null).mapToInt(r -> r.getOrigin().pieces()).sum();
         GuideImportBatch b = p.getBatch();

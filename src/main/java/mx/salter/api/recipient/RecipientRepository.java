@@ -12,13 +12,6 @@ public interface RecipientRepository extends JpaRepository<Recipient, Long>, Jpa
     @Query("""
             select r from Recipient r
             where r.sender.id = :senderId and r.active = true
-              and (r.nameKey = :nameKey or (:phone is not null and r.phoneDigits = :phone))
-            """)
-    List<Recipient> findCandidates(@Param("senderId") Long senderId, @Param("nameKey") String nameKey, @Param("phone") String phone);
-
-    @Query("""
-            select r from Recipient r
-            where r.sender.id = :senderId and r.active = true
               and (r.nameKey in :nameKeys or r.phoneDigits in :phones)
             """)
     List<Recipient> findCandidatesBulk(@Param("senderId") Long senderId, @Param("nameKeys") Collection<String> nameKeys,

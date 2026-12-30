@@ -33,13 +33,15 @@ public class PreparationRow {
     public record Item(String type, Integer quantity) {}
 
     public record Data(String clientName, AddressDto address, String orders, String route, String subRoute, String destinationCode,
-                       List<Item> items, List<CommitPackage> packages, String notes, boolean allowDuplicateOrder, String routeChangeReason) {
+                       List<Item> items, List<CommitPackage> packages, String notes, boolean allowDuplicateOrder, String routeChangeReason,
+                       /** Cliente del catálogo del que esta guía registra una sucursal nueva. */
+                       Long branchOfId) {
         public int pieces() {
             return items == null ? 0 : items.stream().mapToInt(i -> i.quantity() == null ? 0 : i.quantity()).sum();
         }
 
         Data withRouteReason(String reason) {
-            return new Data(clientName, address, orders, route, subRoute, destinationCode, items, packages, notes, allowDuplicateOrder, reason);
+            return new Data(clientName, address, orders, route, subRoute, destinationCode, items, packages, notes, allowDuplicateOrder, reason, branchOfId);
         }
     }
 

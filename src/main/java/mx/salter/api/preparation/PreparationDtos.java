@@ -42,7 +42,9 @@ public final class PreparationDtos {
             @Pattern(regexp = "^([A-Za-z]{2,5})?$", message = "Destino: 2 a 5 letras") String destinationCode,
             @Size(max = 50) List<@Valid ItemInput> items,
             @Size(max = 1000) String notes,
-            boolean allowDuplicateOrder) {}
+            boolean allowDuplicateOrder,
+            /** Sin {@code recipientId}: cliente del catálogo al que pertenece la sucursal nueva. */
+            Long branchOfId) {}
 
     public record SettingsRequest(
             @NotNull Long version,
@@ -83,7 +85,7 @@ public final class PreparationDtos {
                          List<String> issues,
                          /** Para validación humana; no bloquean. */
                          List<String> warnings,
-                         Long guideId, String folio) {}
+                         Long guideId, String folio, Long branchOfId) {}
 
     public record Sibling(Long id, String number, Ref shippingRoute, ManifestPreparation.Status status, int guides, int pieces) {}
 

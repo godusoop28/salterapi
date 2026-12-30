@@ -133,7 +133,9 @@ public class GuideImportService {
             @jakarta.validation.constraints.Size(max = 50) List<@jakarta.validation.Valid CommitItem> items,
             @jakarta.validation.constraints.Size(max = 2000) List<@jakarta.validation.Valid CommitPackage> packages,
             @jakarta.validation.constraints.Size(max = 1000) String notes,
-            boolean allowDuplicateOrder) {}
+            boolean allowDuplicateOrder,
+            /** Sin {@code recipientId}: cliente del catálogo al que pertenece la sucursal nueva. */
+            Long branchOfId) {}
 
     public record CommitRequest(
             Long senderId,
@@ -508,7 +510,7 @@ public class GuideImportService {
         GuideDtos.NewRecipientInput oneTime = null;
         if (recipientId == null) {
             if (CurrentUser.get().has(mx.salter.api.security.Permission.RECIPIENTS_MANAGE)) {
-                recipientId = createOrMatchRecipient(senderId, grp.clientName(), grp.address(), grp.route(), grp.subRoute());
+                recipientId = createOrMatchRecipient(senderId, grp.clientName(), grp.address(), grp.route(), grp.subRoute(), grp.branchOfId());
             } else {
                 oneTime = new GuideDtos.NewRecipientInput(Text.truncate(grp.clientName().trim(), 120), null, null, null,
                         grp.address(), false, true);
@@ -542,8 +544,13 @@ public class GuideImportService {
      * Alta del cliente en el catálogo con la dirección del archivo; si ya existe exactamente, se usa el existente.
      * Los duplicados se revisan ANTES de crear para no marcar la transacción del renglón como fallida.
      */
-    public Long createOrMatchRecipient(Long senderId, String clientName, AddressDto a, String route, String subRoute) {
+    public Long createOrMatchRecipient(Long senderId, String clientName, AddressDto a, String route, String subRoute, Long branchOfId) {
         String name = Text.truncate(clientName.trim(), 120);
+        // Sucursal nueva de un cliente que ya existe: conserva su número de cliente.
+        Recipient client = branchOfId == null ? null : recipientService.requireAccessible(branchOfId);
+        if (client != null && !client.getSender().getId().equals(senderId)) {
+            throw ApiException.business("RECIPIENT_SENDER_MISMATCH", "El cliente no pertenece al remitente.");
+        }
         var check = recipientService.checkDuplicates(new mx.salter.api.recipient.RecipientDtos.DuplicateCheckRequest(senderId, name, null, null,
                 a == null ? null : a.street(), a == null ? null : a.zip(), null));
         if (check.exactDuplicate()) {
@@ -551,7 +558,8 @@ public class GuideImportService {
                 if (m.recipientId() != null && m.level() == mx.salter.api.recipient.DuplicateDetector.Level.EXACT) return m.recipientId();
             }
         }
-        return recipientService.create(new mx.salter.api.recipient.RecipientDtos.RecipientRequest(senderId, name, null, null, null, a, null, null,
+        return recipientService.create(new mx.salter.api.recipient.RecipientDtos.RecipientRequest(senderId, name, null, null, null, a, null,
+                client == null ? null : client.getClientCode(),
                 Text.truncate(Text.trimToNull(route), 20), Text.truncate(Text.trimToNull(subRoute), 20), true, null,
                 null, null, null)).id();
     }

@@ -1,5 +1,7 @@
 package mx.salter.api.recipient;
 
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.Expression;
 import jakarta.persistence.criteria.Predicate;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,7 +43,8 @@ public class RecipientService {
 
     /**
      * Búsqueda tolerante: ignora mayúsculas y acentos, coincide por partes del nombre,
-     * apellido, teléfono o dirección. Cada palabra debe aparecer.
+     * apellido, número de cliente, teléfono o dirección. Cada palabra debe aparecer. Con texto, primero salen los que
+     * coinciden por nombre o número y después los que sólo coinciden por domicilio.
      */
     @Transactional(readOnly = true)
     public PageResponse<RecipientDto> search(Long senderId, String q, Boolean active, Integer page, Integer size) {
@@ -52,22 +55,50 @@ public class RecipientService {
             if (scopedSender != null) ps.add(cb.equal(root.get("sender").get("id"), scopedSender));
             ps.add(cb.equal(root.get("active"), active == null || active));
             if (q != null && !q.isBlank()) {
+                List<Predicate> byName = new ArrayList<>();
                 for (String token : Text.normalize(q).split(" ")) {
-                    if (token.isBlank()) continue;
+                    // "S.A." = "SA": el punto no distingue a un cliente de otro.
+                    String plain = token.replace(".", "");
+                    if (plain.isBlank()) continue;
+                    byName.add(cb.or(cb.like(withoutDots(cb, root.get("nameKey")), Text.likePattern(plain), '\\'),
+                            cb.equal(root.get("clientCode"), token)));
                     String digits = token.replaceAll("\\D", "");
                     String like = Text.likePattern(token);
                     if (digits.length() >= 4 && digits.length() == token.length()) {
                         ps.add(cb.or(cb.like(root.get("searchText"), like, '\\'),
                                 cb.like(root.get("phoneDigits"), "%" + digits + "%")));
                     } else {
-                        ps.add(cb.like(root.get("searchText"), like, '\\'));
+                        ps.add(cb.or(cb.like(root.get("searchText"), like, '\\'),
+                                cb.like(withoutDots(cb, root.get("searchText")), Text.likePattern(plain), '\\')));
                     }
+                }
+                if (query != null && Long.class != query.getResultType() && !byName.isEmpty()) {
+                    query.orderBy(cb.asc(cb.selectCase().when(cb.and(byName.toArray(Predicate[]::new)), 0).otherwise(1)),
+                            cb.asc(root.get("nameKey")), cb.asc(root.get("id")));
                 }
             }
             if (query != null && Long.class != query.getResultType()) root.fetch("sender");
             return cb.and(ps.toArray(Predicate[]::new));
         };
-        return PageResponse.of(repo.findAll(spec, Paging.of(page, size, Sort.by("firstName", "lastName"))), RecipientDto::of);
+        // Con texto el orden lo pone la búsqueda; el id evita repetir u omitir sucursales con el mismo nombre entre páginas.
+        Sort sort = q != null && !Text.normalize(q).replace(".", "").isBlank() ? Sort.unsorted() : Sort.by("firstName", "lastName", "id");
+        return PageResponse.of(repo.findAll(spec, Paging.of(page, size, sort)), RecipientDto::of);
+    }
+
+    private static Expression<String> withoutDots(CriteriaBuilder cb, Expression<String> text) {
+        return cb.function("replace", String.class, text, cb.literal("."), cb.literal(""));
+    }
+
+    /** Registros activos del remitente que pueden ser el mismo cliente: mismas palabras en el nombre (en cualquier orden) o mismo teléfono. */
+    private List<Recipient> candidates(Long senderId, Candidate c) {
+        return repo.findAll((root, query, cb) -> {
+            List<Predicate> words = new ArrayList<>();
+            for (String w : c.nameKey().split(" ")) if (!w.isBlank()) words.add(cb.like(root.get("nameKey"), Text.likePattern(w), '\\'));
+            List<Predicate> any = new ArrayList<>();
+            if (!words.isEmpty()) any.add(cb.and(words.toArray(Predicate[]::new)));
+            if (c.phoneDigits() != null) any.add(cb.equal(root.get("phoneDigits"), c.phoneDigits()));
+            return cb.and(cb.equal(root.get("sender").get("id"), senderId), cb.isTrue(root.get("active")), cb.or(any.toArray(Predicate[]::new)));
+        }, Sort.by("id"));
     }
 
     @Transactional(readOnly = true)
@@ -89,7 +120,7 @@ public class RecipientService {
     public DuplicateCheckResponse checkDuplicates(DuplicateCheckRequest req) {
         Sender s = senders.requireAccessible(req.senderId());
         Candidate c = Candidate.of(req.firstName(), req.lastName(), req.phone(), req.street(), req.zip());
-        List<Match> m = DuplicateDetector.matches(c, repo.findCandidates(s.getId(), c.nameKey(), c.phoneDigits())).stream()
+        List<Match> m = DuplicateDetector.matches(c, candidates(s.getId(), c)).stream()
                 .filter(x -> !x.recipientId().equals(req.excludeId())).toList();
         return new DuplicateCheckResponse(m.stream().anyMatch(x -> x.level() == Level.EXACT), m);
     }
@@ -131,7 +162,7 @@ public class RecipientService {
     private void guardDuplicates(Long senderId, Recipient r, Long excludeId, boolean allowProbable) {
         Candidate c = Candidate.of(r.getFirstName(), r.getLastName(), r.getPhone(),
                 r.getAddress() == null ? null : r.getAddress().getStreet(), r.getAddress() == null ? null : r.getAddress().getZip());
-        List<Match> m = DuplicateDetector.matches(c, repo.findCandidates(senderId, c.nameKey(), c.phoneDigits())).stream()
+        List<Match> m = DuplicateDetector.matches(c, candidates(senderId, c)).stream()
                 .filter(x -> !x.recipientId().equals(excludeId)).toList();
         if (m.stream().anyMatch(x -> x.level() == Level.EXACT)) {
             throw new DuplicateRecipientException(true, m);
