@@ -53,9 +53,9 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <p>Dos presentaciones con la MISMA lógica de generación:
  * <ul>
- *   <li>{@link Variant#CLIENTE}: el formato oficial (consignatario, nombre y firma), que es lo que se pega en el bulto.
- *       NO incluye el teléfono de quien recibe. Los datos personales no van en metadatos, nombre de archivo ni código.</li>
- *   <li>{@link Variant#INTERNA}: igual, más el teléfono de quien recibe, sólo para personal autorizado.</li>
+ *   <li>{@link Variant#CLIENTE}: SIN datos de quien recibe: ni nombre, clave, teléfono, calle, ni el espacio de nombre y
+ *       firma. Del destino sólo lleva municipio, estado y C.P. Tampoco van en metadatos, nombre de archivo ni código.</li>
+ *   <li>{@link Variant#INTERNA}: consignatario con dirección y teléfono, nombre y firma. Sólo personal autorizado.</li>
  * </ul>
  */
 @Service
@@ -219,13 +219,15 @@ public class GuidePdfService {
             logo(1040, 6, 1300, 160);
             hline(171, 92, 1442);
 
-            // ── 2. Consignatario (teléfono sólo en la versión interna) + fecha, peso, dimensiones ──
-            spread(f.semi, 31, "CONSIGNATARIO.", 100, 217, 383);
+            // ── 2. Consignatario (interna) o sólo el destino geográfico (cliente) + fecha, peso, dimensiones ──
+            boolean internal = v == Variant.INTERNA;
+            spread(f.semi, 31, internal ? "CONSIGNATARIO." : "DESTINO.", 100, 217, internal ? 383 : 215);
             String line1 = up(g.getRcptClientCode() == null ? g.getRcptName() : "#" + g.getRcptClientCode() + "  " + g.getRcptName());
             String line2 = up(Text.join(g.getRcptStreet(), g.getRcptNeighborhood() == null ? null : "COL. " + g.getRcptNeighborhood()));
             String line3 = up(Text.join(g.getRcptCity(), g.getRcptState(), g.getRcptZip() == null ? null : "C.P. " + g.getRcptZip()));
-            boolean phone = v == Variant.INTERNA && g.getRcptPhone() != null;
-            String[] lines = phone ? new String[]{line1, line2, line3, "TEL. " + g.getRcptPhone()} : new String[]{line1, line2, line3};
+            boolean phone = internal && g.getRcptPhone() != null;
+            String[] lines = !internal ? new String[]{up(g.getRcptCity()), up(g.getRcptState()), g.getRcptZip() == null ? "" : "C.P. " + g.getRcptZip()}
+                    : phone ? new String[]{line1, line2, line3, "TEL. " + g.getRcptPhone()} : new String[]{line1, line2, line3};
             float[] base = phone ? new float[]{262, 295, 328, 361} : new float[]{273, 316, 358};
             float bodySize = phone ? 31 : 35.5f;
             for (int i = 0; i < lines.length; i++) text(f.semi, bodySize, 0, lines[i], 103, base[i], Element.ALIGN_LEFT, 840 - 103);
@@ -270,7 +272,8 @@ public class GuidePdfService {
             text(f.bold, 58, 0, g.getCommitmentDate() == null ? "" : SHORT.format(g.getCommitmentDate()), 1117, 885,
                     Element.ALIGN_CENTER, 640);
 
-            // ── 6. Nombre y firma de quien recibe ──
+            // ── 6. Nombre y firma de quien recibe (sólo interna) ──
+            if (!internal) return;
             hline(952, 92, 1444);
             spread(f.semi, 28, "NOMBRE", 247, 987, 196);
             spread(f.semi, 28, "FIRMA", 1087, 987, 151);

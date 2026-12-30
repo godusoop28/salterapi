@@ -33,6 +33,7 @@ src/main/java/mx/salter/api/
   security/    JWT, filtro, permisos, alcance del usuario actual
   user/        usuarios, roles, permisos por rol y por usuario, administrador inicial
   sender/      remitentes (clientes empresariales)
+  preparation/ manifiestos en preparación desde Excel (guardado automático, guías a mano, confirmación)
   recipient/   destinatarios, búsqueda sin acentos, duplicados, importación Excel/CSV
   catalog/     turnos, conceptos de mercancía, configuración, folios consecutivos
   guide/       guías, partidas, máquina de estados, historial, alcance, PDF

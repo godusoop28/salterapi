@@ -57,10 +57,11 @@ public class ManifestController {
     public PageResponse<ManifestSummaryDto> search(@RequestParam(required = false) Manifest.Status status,
                                                    @RequestParam(required = false) Long shiftId, @RequestParam(required = false) Long senderId,
                                                    @RequestParam(required = false) Long shippingRouteId,
+                                                   @RequestParam(required = false) Long createdById,
                                                    @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
                                                    @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
                                                    @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
-        return service.search(status, shiftId, senderId, shippingRouteId, from, to, page, size);
+        return service.search(status, shiftId, senderId, shippingRouteId, createdById, from, to, page, size);
     }
 
     @GetMapping("/{id}")
@@ -86,6 +87,27 @@ public class ManifestController {
     public ResponseEntity<Void> delete(@PathVariable Long id, @RequestParam(required = false) Long version) {
         service.deleteDraft(id, version);
         return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/{id}/provisional/discard")
+    @PreAuthorize("hasAuthority('MANIFESTS_MANAGE')")
+    @Operation(summary = "Cancela las guías provisionales (sin folio) del manifiesto en preparación; el consecutivo no se pierde.")
+    public ManifestDto discardProvisional(@PathVariable Long id, @RequestBody(required = false) ManifestDtos.DiscardRequest req) {
+        return service.discardProvisional(id, req == null ? null : req.reason(), req == null ? null : req.version());
+    }
+
+    @GetMapping("/creators")
+    @PreAuthorize("hasAnyAuthority('MANIFESTS_VIEW','MANIFESTS_MANAGE','DISPATCH_AUTHORIZE','DISPATCH_REGISTER')")
+    @Operation(summary = "Usuarios que han elaborado manifiestos (para el filtro).")
+    public java.util.List<mx.salter.api.auth.AuthDtos.Ref> creators() {
+        return service.creators();
+    }
+
+    @PostMapping("/{id}/guides/confirm")
+    @PreAuthorize("hasAuthority('MANIFESTS_MANAGE') and hasAuthority('GUIDES_CONFIRM')")
+    @Operation(summary = "Confirma las guías provisionales que viajan: les asigna folio en el orden del manifiesto, SIN cerrarlo.")
+    public ManifestDto confirmGuides(@PathVariable Long id, @RequestParam(required = false) Long version) {
+        return service.confirmGuides(id, version);
     }
 
     @PostMapping("/{id}/close")

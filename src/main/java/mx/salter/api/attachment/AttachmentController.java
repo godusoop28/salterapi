@@ -55,10 +55,12 @@ public class AttachmentController {
     private final AuditService audit;
     private final FileStorage storage;
     private final mx.salter.api.recipient.RecipientService recipients;
+    private final mx.salter.api.operation.AssignmentRepository assignments;
     private final long maxBytes;
     private final Set<String> allowed;
 
     public AttachmentController(AttachmentRepository repo, GuideRepository guides, IncidentRepository incidents, GuideAccess access,
+                                mx.salter.api.operation.AssignmentRepository assignments,
                                 AuditService audit, FileStorage storage, mx.salter.api.recipient.RecipientService recipients,
                                 @Value("${salter.uploads.max-bytes:5242880}") long maxBytes,
                                 @Value("${salter.uploads.allowed-types:image/jpeg,image/png,image/webp,application/pdf}") String allowed) {
@@ -69,6 +71,7 @@ public class AttachmentController {
         this.audit = audit;
         this.storage = storage;
         this.recipients = recipients;
+        this.assignments = assignments;
         this.maxBytes = maxBytes;
         this.allowed = Arrays.stream(allowed.split(",")).map(String::trim).collect(Collectors.toSet());
     }
@@ -135,6 +138,8 @@ public class AttachmentController {
     private void requireOwnerAccess(Attachment.OwnerType type, Long ownerId, boolean write) {
         SalterPrincipal p = CurrentUser.get();
         if (type == Attachment.OwnerType.RECIPIENT) {
+            // El repartidor sólo ve (no modifica) la foto del local mientras tiene asignada una entrega ahí.
+            if (!write && p.has(Permission.DELIVERIES_OWN) && p.courierId() != null && assignments.deliversTo(p.courierId(), ownerId)) return;
             // Foto del local de entrega: mismo alcance que el catálogo de destinatarios.
             if (!p.hasAny(Permission.RECIPIENTS_VIEW, Permission.RECIPIENTS_MANAGE)) throw ApiException.notFound("Destinatario");
             recipients.requireAccessible(ownerId);

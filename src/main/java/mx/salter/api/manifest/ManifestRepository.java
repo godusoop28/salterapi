@@ -18,12 +18,14 @@ public interface ManifestRepository extends JpaRepository<Manifest, Long> {
             select m from Manifest m
             where (:status is null or m.status = :status)
               and (:shiftId is null or m.shift.id = :shiftId)
-              and (:senderId is null or m.sender.id = :senderId)
+              and (:senderId is null or m.sender.id = :senderId or exists (
+                    select 1 from ManifestGuide mg where mg.manifest = m and mg.guide.sender.id = :senderId))
+              and (:createdById is null or m.createdBy.id = :createdById)
               and (:routeId is null or m.shippingRoute.id = :routeId)
               and m.operationDate >= :from and m.operationDate <= :to
             """)
     Page<Manifest> search(@Param("status") Manifest.Status status, @Param("shiftId") Long shiftId,
-                          @Param("senderId") Long senderId, @Param("routeId") Long routeId,
+                          @Param("senderId") Long senderId, @Param("routeId") Long routeId, @Param("createdById") Long createdById,
                           @Param("from") LocalDate from, @Param("to") LocalDate to, Pageable pageable);
 
     /** Manifiesto en preparación de una ruta (a lo más uno, por índice único parcial). */

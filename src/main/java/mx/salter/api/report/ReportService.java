@@ -27,18 +27,21 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ReportService {
     public record Filter(LocalDate from, LocalDate to, Long senderId, Long shiftId, Long courierId, GuideStatus status, String destination,
-                         String client, String subRoute, Long shippingRouteId, Long manifestId, String folio) {
+                         String client, String subRoute, Long shippingRouteId, Long manifestId, String folio, String branch) {
         public Filter(LocalDate from, LocalDate to, Long senderId, Long shiftId, Long courierId, GuideStatus status, String destination) {
-            this(from, to, senderId, shiftId, courierId, status, destination, null, null, null, null, null);
+            this(from, to, senderId, shiftId, courierId, status, destination, null, null, null, null, null, null);
         }
 
         Filter with(LocalDate f, LocalDate t, Long sender, Long courier) {
-            return new Filter(f, t, sender, shiftId, courier, status, destination, client, subRoute, shippingRouteId, manifestId, folio);
+            return new Filter(f, t, sender, shiftId, courier, status, destination, client, subRoute, shippingRouteId, manifestId, folio, branch);
         }
     }
 
     /** Número de pedidos de una guía (separados por coma u otro separador en order_reference). */
     static final String ORDERS_SQL = "coalesce(cardinality(array_remove(regexp_split_to_array(upper(coalesce(g.order_reference, '')), '[^A-Z0-9-]+'), '')), 0)";
+
+    private static final String BRANCH_SQL = "translate(lower(concat_ws(' ', g.rcpt_street, g.rcpt_neighborhood, g.rcpt_city, g.rcpt_zip)), "
+            + "'áéíóúüñ', 'aeiouun')";
 
     /**
      * Gráfica del día del cliente. Conjunto evaluado: guías del remitente CONFIRMADAS en el día (zona horaria de México),
@@ -190,17 +193,24 @@ public class ReportService {
                         + "where m.occurred_at >= :from and m.occurred_at < :to" + gw + " group by 1 order by 1",
                 ps.addValue("tz", zone.getId()));
 
-        // Productividad por operador (repartidor): guías asignadas/transportadas y lo entregado (guías, pedidos y piezas).
+        // Productividad por operador: guías, PEDIDOS y piezas que transportó (salieron con él) y las que entregó.
+        // Cada guía cuenta una vez por operador; si se reasignó, cuenta para quien la tiene o la entregó.
         List<Map<String, Object>> byCourier = jdbc.queryForList(
-                "select c.id courier_id, c.name courier, count(*) filter (where a.active) active_assignments, "
-                        + "count(distinct a.guide_id) guides_assigned, "
-                        + "count(distinct a.guide_id) filter (where g.status in ('EN_TRANSITO','RECIBIDA_DESTINO','ENTREGADA','CON_INCIDENCIA')) guides_transported, "
-                        + "count(distinct d.guide_id) delivered, "
-                        + "coalesce(sum(" + ORDERS_SQL + ") filter (where d.guide_id is not null), 0) orders_delivered, "
-                        + "coalesce(sum(g.package_count) filter (where d.guide_id is not null), 0) pieces_delivered "
+                "select t.courier_id, t.courier, count(*) filter (where t.active) active_assignments, count(*) guides_assigned, "
+                        + "count(*) filter (where t.transported) guides_transported, "
+                        + "coalesce(sum(t.orders) filter (where t.transported), 0) orders_transported, "
+                        + "coalesce(sum(t.pieces) filter (where t.transported), 0) pieces_transported, "
+                        + "count(*) filter (where t.delivered) delivered, "
+                        + "coalesce(sum(t.orders) filter (where t.delivered), 0) orders_delivered, "
+                        + "coalesce(sum(t.pieces) filter (where t.delivered), 0) pieces_delivered from ("
+                        + "select c.id courier_id, c.name courier, g.id, bool_or(a.active) active, "
+                        + ORDERS_SQL + " orders, coalesce(g.package_count, 0) pieces, "
+                        + "bool_or(d.guide_id is not null and d.delivered_at >= :from and d.delivered_at < :to) delivered, "
+                        + "g.status in ('EN_TRANSITO','RECIBIDA_DESTINO','ENTREGADA','CON_INCIDENCIA') and bool_or(a.active or d.guide_id is not null) transported "
                         + "from courier_assignments a join couriers c on c.id = a.courier_id join guides g on g.id = a.guide_id "
-                        + "left join deliveries d on d.guide_id = a.guide_id and d.delivered_at >= :from and d.delivered_at < :to "
-                        + "where (a.active or a.assigned_at >= :from)" + gw + " group by c.id, c.name order by c.name", ps);
+                        + "left join deliveries d on d.guide_id = a.guide_id and d.courier_id = a.courier_id "
+                        + "where (a.active or (a.assigned_at >= :from and a.assigned_at < :to) or (d.delivered_at >= :from and d.delivered_at < :to))" + gw
+                        + " group by c.id, c.name, g.id) t group by t.courier_id, t.courier order by t.courier", ps);
 
         // Productividad por usuario que elaboró (nombre, no correo): guías, pedidos y piezas confirmadas.
         List<Map<String, Object>> byCreator = jdbc.queryForList(
@@ -244,9 +254,11 @@ public class ReportService {
                 "select coalesce(g.folio, 'BORRADOR-' || g.id) folio, g.status, "
                         + "to_char(g.created_at at time zone :tz, 'YYYY-MM-DD HH24:MI') created_at, "
                         + "to_char(g.confirmed_at at time zone :tz, 'YYYY-MM-DD HH24:MI') confirmed_at, "
-                        + "g.sender_name, g.rcpt_name, g.rcpt_city, g.rcpt_state, g.sub_route, sr.code shipping_route, "
+                        + "g.sender_name, g.rcpt_name, concat_ws(', ', g.rcpt_street, g.rcpt_neighborhood) branch, g.rcpt_city, g.rcpt_state, g.sub_route, sr.code shipping_route, "
                         + "(select m.number from manifest_guides mg join manifests m on m.id = mg.manifest_id where mg.guide_id = g.id and mg.active limit 1) manifest, "
-                        + "g.order_reference, " + ORDERS_SQL + " orders, g.package_count, "
+                        + "g.order_reference, " + ORDERS_SQL + " orders, "
+                        + "(select string_agg(t.q || ' ' || t.description, ', ' order by t.description) from (select gi.description, "
+                        + "sum(gi.quantity)::int q from guide_items gi where gi.guide_id = g.id group by gi.description) t) packages, g.package_count, "
                         + "s.name shift, u.full_name created_by, c.name courier "
                         + "from guides g left join shifts s on s.id = g.shift_id join users u on u.id = g.created_by "
                         + "left join shipping_routes sr on sr.id = g.shipping_route_id "
@@ -289,6 +301,15 @@ public class ReportService {
         if (f.client() != null && !f.client().isBlank()) {
             w.add("g.search_text like :client");
             ps.addValue("client", mx.salter.api.common.Text.likePattern(f.client()));
+        }
+        // Sucursal = dirección de entrega: cada palabra debe aparecer en calle, colonia, municipio o C.P. (sin acentos).
+        if (f.branch() != null && !f.branch().isBlank()) {
+            int i = 0;
+            for (String word : mx.salter.api.common.Text.normalize(f.branch()).split(" ")) {
+                if (word.isBlank()) continue;
+                w.add(BRANCH_SQL + " like :branch" + i);
+                ps.addValue("branch" + i++, mx.salter.api.common.Text.likePattern(word));
+            }
         }
         if (f.subRoute() != null && !f.subRoute().isBlank()) {
             w.add("g.sub_route = :subRoute");

@@ -86,6 +86,7 @@ public class OperationService {
         r.setDifferences(Text.trimToNull(req.differences()));
         r.setNotes(Text.trimToNull(req.notes()));
         receptions.saveAndFlush(r);
+        if (r.getLocation() != null) g.setCurrentLocation(Text.truncate(r.getLocation(), 160));
         Map<String, Object> meta = new LinkedHashMap<>();
         if (req.receivedCount() != null) meta.put("receivedCount", req.receivedCount());
         meta.put("expectedCount", g.pieces());

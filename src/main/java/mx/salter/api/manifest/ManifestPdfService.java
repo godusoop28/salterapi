@@ -43,9 +43,12 @@ public class ManifestPdfService {
     private final SettingsService settings;
     private final AuditService audit;
     private final ZoneId zone;
+    private final mx.salter.api.operation.CourierRepository couriers;
 
     public ManifestPdfService(ManifestRepository manifests, DispatchRepository dispatches, ManifestService manifestService,
-                              SettingsService settings, AuditService audit, ZoneId zone) {
+                              SettingsService settings, AuditService audit, ZoneId zone,
+                              mx.salter.api.operation.CourierRepository couriers) {
+        this.couriers = couriers;
         this.manifests = manifests;
         this.dispatches = dispatches;
         this.manifestService = manifestService;
@@ -85,6 +88,12 @@ public class ManifestPdfService {
         var d = dispatches.findByManifestId(m.getId()).orElse(null);
         info.addCell(labeled("Despacho", d == null ? "Pendiente" : PdfSupport.fmt(d.getDispatchedAt(), zone)
                 + (d.getVehicle() == null ? "" : " · " + d.getVehicle())));
+        String senderNames = m.activeGuides().stream().map(mg -> mg.getGuide().getSenderName()).distinct().collect(Collectors.joining(", "));
+        info.addCell(labeled("Remitente", senderNames));
+        info.addCell(labeled("Operador", d == null || d.getCourierId() == null ? "Pendiente"
+                : couriers.findById(d.getCourierId()).map(mx.salter.api.operation.Courier::getName).orElse(null)));
+        info.addCell(labeled("Guías del Excel", r.excel().guides() + " (" + r.excel().pieces() + " piezas)"));
+        info.addCell(labeled("Guías manuales", r.manual().guides() + " (" + r.manual().pieces() + " piezas)"));
         doc.add(info);
 
         PdfPTable totals = new PdfPTable(6);
@@ -107,7 +116,7 @@ public class ManifestPdfService {
         for (ManifestGuide mg : m.activeGuides()) {
             Guide g = mg.getGuide();
             t.addCell(td(String.valueOf(i++)));
-            t.addCell(td(g.getFolio()));
+            t.addCell(td(g.getFolio() == null ? "Provisional" : g.getFolio()));
             t.addCell(td(g.getRcptName()));
             t.addCell(td(g.getSubRoute()));
             t.addCell(td(g.getOrderReference()));
@@ -124,7 +133,7 @@ public class ManifestPdfService {
             nt.setWidthPercentage(100);
             for (String h : new String[]{"Folio", "Cliente", "Motivo"}) nt.addCell(th(h));
             for (ManifestGuide mg : notTravelling) {
-                nt.addCell(td(mg.getGuide().getFolio()));
+                nt.addCell(td(mg.getGuide().getFolio() == null ? "Provisional" : mg.getGuide().getFolio()));
                 nt.addCell(td(mg.getGuide().getRcptName()));
                 nt.addCell(td(mg.getTravelReason()));
             }

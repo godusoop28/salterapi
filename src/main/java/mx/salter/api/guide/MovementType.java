@@ -19,6 +19,7 @@ public enum MovementType {
     CANCELACION("Guía cancelada"),
     NOTA("Observación"),
     CAMBIO_RUTA("Cambio de ruta de embarque"),
+    TRASLADO("Traslado entre locales"),
     MANIFIESTO_ASIGNADO("Agregada al manifiesto en preparación"),
     MANIFIESTO_RETIRADA("Retirada del manifiesto en preparación"),
     NO_VIAJA("Marcada como «No viaja»"),

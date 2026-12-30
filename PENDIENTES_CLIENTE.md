@@ -54,10 +54,20 @@ claramente señalados; ninguno debe considerarse acuerdo definitivo hasta valida
 | 23 | Manifiesto en preparación por ruta | Uno por ruta de embarque; incluye guías de cualquier fecha mientras esté abierto | Índice `ux_manifests_open_route` | Si debe partirse por fecha o turno |
 | 24 | Guías «No viaja» | No se despachan; al registrar la salida quedan en el historial del manifiesto y pasan al siguiente en preparación de su ruta | `ManifestService.dispatch` | — |
 | 25 | Gráfica del día del cliente | Guías **confirmadas hoy** (hora de México), sin canceladas | `ReportService.today` | Si debe ser «guías con movimiento hoy» |
-| 26 | Versión de la guía para cliente | ✅ **Lleva el consignatario y nombre/firma** (confirmado: es la que se pega en el bulto). La interna sólo agrega el teléfono, para personal operativo | `GuidePdfService.Variant` | — |
+| 26 | Versión de la guía para cliente | **Sin nombre, contacto, calle ni firma del consignatario**: sólo el destino geográfico (municipio, estado y C.P.). Sustituye la decisión anterior (llevaba consignatario y firma). La interna conserva todo, para personal operativo | `GuidePdfService.Variant` | Qué versión se pega en el bulto |
 | 27 | Formato del manifiesto | Plantilla PROVISIONAL mejorada (ruta, totales, viaja/no viaja, cambios de ruta, firmas) | `ManifestPdfService` | Ejemplo oficial del cliente |
 | 28 | DPN | No existe en el código ni en el importador; el reporte de guías no exporta identificadores de bulto (LPN/DPN) | `ReportExporter` | Confirmar en qué documento aparece el DPN |
-| 29 | Traslado entre locales / centros de reparto | NO implementado: no hay catálogo de centros. Hoy se cubre con cambio de ruta + asignación de operador | — | Definir centros y reglas |
+| 29 | Traslado entre locales / centros de reparto | Implementado con permiso `ROUTES_REASSIGN`, motivo e historial. El local es texto con sugerencias de los ya usados: no hay catálogo de centros | `GuideService.transfer` | Lista oficial de centros |
 | 30 | Correspondencia manual de columnas del reporte de carga | El importador de guías detecta encabezados por sinónimos; si no los reconoce indica las columnas requeridas | `GuideImportService.findHeader` | Si llegarán reportes con otros encabezados |
 | 31 | Cliente del reporte con el nombre escrito distinto al listado | Se relaciona solo ("PROBABLE") si comparte 2+ palabras del nombre y el mismo C.P. con UN único cliente del catálogo (ej. MARGARITO JIMENEZ AMAYA = JIMENEZ AMAYA MARGARITOREFACCIONARIA JIMENEZ) | `GuideImportService.probable` | — |
 | 32 | Subruta de clientes nuevos del reporte de carga | Se sugiere la subruta que tienen TODOS los clientes del catálogo del mismo municipio y ruta (Jiutepec/74 → CVA-04). Si hay varias (Cuernavaca: CVA-01 y CVA-02) se deja vacía | `GuideImportService.subRouteByCity` | — |
+
+## Decisiones de V11 (preparación de manifiestos)
+
+| # | Tema | Valor implementado | Dónde se cambia | Por confirmar |
+|---|---|---|---|---|
+| 33 | Guardado al importar | Subir el Excel guarda un manifiesto en preparación por ruta (`PREP-000001`), sin folios. Cada cambio se guarda solo y con control de versión | `PreparationService` | — |
+| 34 | Quién ve una preparación | Todos los usuarios del mismo remitente; el personal interno ve todas | `PreparationService.visible` | — |
+| 35 | Asignación de folios | Al confirmar las guías (`GUIDES_CONFIRM`). Si quedan provisionales, cerrar el manifiesto también se los asigna | `ManifestService.close` | Si cerrar debe exigir `GUIDES_CONFIRM` |
+| 36 | Sucursales | Mismo cliente con otra dirección = otra sucursal. Lo ambiguo se avisa y no se junta solo | `GuideImportService`, `AddressKeys` | — |
+| 37 | Peso y dimensiones de guías importadas | NO APLICA (el reporte no los trae) | `GuideImportService.createGuide` | — |

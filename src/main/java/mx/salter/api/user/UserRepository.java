@@ -18,6 +18,10 @@ public interface UserRepository extends JpaRepository<User, Long> {
     @Query("select u from User u where lower(u.email) = lower(:email)")
     Optional<User> findByEmailForLogin(@Param("email") String email);
 
+    /** Pone en fila los inicios de sesión simultáneos de la misma cuenta. NO KEY: la auditoría independiente puede referenciar al usuario. */
+    @Query(value = "select id from users where lower(email) = lower(:email) for no key update", nativeQuery = true)
+    Optional<Long> lockForLogin(@Param("email") String email);
+
     boolean existsByEmailIgnoreCase(String email);
 
     boolean existsByEmailIgnoreCaseAndIdNot(String email, Long id);

@@ -114,6 +114,20 @@ public class GuideController {
         return service.getByFolio(folio);
     }
 
+    @GetMapping("/locations")
+    @PreAuthorize("hasAuthority('ROUTES_REASSIGN')")
+    @Operation(summary = "Locales o centros ya usados en traslados y recepciones (sugerencias).")
+    public List<String> locations() {
+        return service.locations();
+    }
+
+    @PostMapping("/{id}/transfer")
+    @PreAuthorize("hasAuthority('ROUTES_REASSIGN')")
+    @Operation(summary = "Traslada la guía a otro local o centro, con motivo. Queda en su historial.")
+    public GuideDto transfer(@PathVariable Long id, @Valid @RequestBody GuideDtos.TransferRequest req) {
+        return service.transfer(id, req);
+    }
+
     @GetMapping("/{id}/movements")
     public List<MovementDto> movements(@PathVariable Long id) {
         return service.movements(id);
@@ -157,6 +171,13 @@ public class GuideController {
     public GuideImportService.CommitResult importCommit(@Valid @RequestBody GuideImportService.CommitRequest req) {
         if (req.confirm()) CurrentUser.require(mx.salter.api.security.Permission.GUIDES_CONFIRM);
         return importer.commit(req);
+    }
+
+    @PostMapping("/import/batches/{batchId}/discard")
+    @PreAuthorize("hasAuthority('GUIDES_CREATE')")
+    @Operation(summary = "Cancela la importación: sus guías provisionales (sin folio) salen del manifiesto. El consecutivo no se pierde.")
+    public GuideImportService.DiscardResult importDiscard(@PathVariable Long batchId) {
+        return importer.discard(batchId);
     }
 
     @PostMapping("/import/summary")

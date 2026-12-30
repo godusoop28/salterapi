@@ -44,4 +44,17 @@ public class FolioService {
         seq.setPadding(padding);
         return seq.getPrefix() + String.format("%0" + seq.getPadding() + "d", value);
     }
+
+    /**
+     * Siguiente número de guía de esas siglas SIN tomarlo (sólo para mostrar el folio estimado de las guías provisionales
+     * de un manifiesto). El folio real se toma al cerrar el manifiesto.
+     */
+    @Transactional(readOnly = true)
+    public long peekGuide(String prefix) {
+        return repo.findById(GUIDE + ":" + prefix).map(FolioSequence::getNextValue).orElse(1L);
+    }
+
+    public static String formatGuide(String prefix, long value, int padding) {
+        return prefix + String.format("%0" + padding + "d", value);
+    }
 }

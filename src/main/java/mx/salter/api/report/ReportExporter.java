@@ -26,10 +26,10 @@ import org.springframework.stereotype.Component;
 @Component
 public class ReportExporter {
     /** Columnas del reporte de guías. No incluye LPN/DPN (identificadores de bulto), por solicitud del cliente. */
-    static final String[] KEYS = {"folio", "status", "created_at", "confirmed_at", "sender_name", "rcpt_name", "rcpt_city",
-            "rcpt_state", "shipping_route", "sub_route", "manifest", "order_reference", "orders", "package_count", "shift", "created_by", "courier"};
-    static final String[] HEADERS = {"Folio", "Estado", "Elaborada", "Confirmada", "Remitente", "Cliente", "Ciudad",
-            "Estado (entidad)", "Ruta de embarque", "Subruta", "Manifiesto", "Pedido(s)", "Núm. pedidos", "Piezas", "Turno", "Elaboró", "Operador"};
+    static final String[] KEYS = {"folio", "status", "created_at", "confirmed_at", "sender_name", "rcpt_name", "branch", "rcpt_city",
+            "rcpt_state", "shipping_route", "sub_route", "manifest", "order_reference", "orders", "packages", "package_count", "shift", "created_by", "courier"};
+    static final String[] HEADERS = {"Folio", "Estado", "Elaborada", "Confirmada", "Remitente", "Cliente", "Sucursal (dirección)", "Ciudad",
+            "Estado (entidad)", "Ruta de embarque", "Subruta", "Manifiesto", "Pedido(s)", "Núm. pedidos", "Bultos", "Piezas", "Turno", "Elaboró", "Operador"};
 
     public byte[] csv(List<Map<String, Object>> rows) {
         StringBuilder sb = new StringBuilder("﻿");
@@ -94,13 +94,25 @@ public class ReportExporter {
         k.addCell(PdfSupport.labeled("Incidencias", String.valueOf(s.incidentsCreated())));
         doc.add(k);
         doc.add(PdfSupport.section("Detalle (" + rows.size() + " guías)"));
-        int[] cols = {0, 1, 2, 4, 5, 8, 9, 10, 12, 13, 15, 16};
+        int[] cols = {0, 1, 2, 4, 5, 6, 9, 10, 11, 13, 14, 15, 17, 18};
         PdfPTable t = new PdfPTable(cols.length);
         t.setWidthPercentage(100);
         t.setHeaderRows(1);
         for (int c : cols) t.addCell(th(HEADERS[c]));
         for (Map<String, Object> r : rows) for (int c : cols) t.addCell(td(value(r, KEYS[c])));
         doc.add(t);
+        if (!s.byCourier().isEmpty()) {
+            doc.add(PdfSupport.section("Productividad por operador"));
+            PdfPTable o = new PdfPTable(new float[]{3f, 1f, 1f, 1f, 1f, 1f, 1f});
+            o.setWidthPercentage(100);
+            for (String h : new String[]{"Operador", "Guías transportadas", "Pedidos transportados", "Piezas transportadas", "Guías entregadas",
+                    "Pedidos entregados", "Piezas entregadas"}) o.addCell(th(h));
+            for (Map<String, Object> r : s.byCourier()) {
+                for (String c : new String[]{"courier", "guides_transported", "orders_transported", "pieces_transported", "delivered",
+                        "orders_delivered", "pieces_delivered"}) o.addCell(td(String.valueOf(r.get(c))));
+            }
+            doc.add(o);
+        }
         doc.add(new Paragraph("Generado por SALTER a partir de los movimientos registrados.", PdfSupport.SMALL));
         doc.close();
         return out.toByteArray();

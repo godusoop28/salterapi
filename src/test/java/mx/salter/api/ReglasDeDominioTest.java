@@ -6,6 +6,7 @@ import mx.salter.api.guide.GuideStatus;
 import mx.salter.api.recipient.DuplicateDetector;
 import mx.salter.api.recipient.DuplicateDetector.Candidate;
 import mx.salter.api.recipient.DuplicateDetector.Level;
+import mx.salter.api.common.AddressKeys;
 import mx.salter.api.common.Text;
 import org.junit.jupiter.api.Test;
 
@@ -34,5 +35,25 @@ class ReglasDeDominioTest {
         assertThat(GuideStatus.LISTA_SALIDA.canTransitionTo(GuideStatus.EN_TRANSITO)).isTrue();
         assertThat(GuideStatus.ENTREGADA.nextStatuses()).isEmpty();
         assertThat(GuideStatus.CANCELADA.nextStatuses()).isEmpty();
+    }
+
+    @Test
+    void sucursalesPorDireccionNormalizada() {
+        // Misma dirección escrita distinto: acentos, espacios, signos y abreviaturas
+        assertThat(AddressKeys.of("Av. Juárez  No. 10, Col. Centro")).isEqualTo(AddressKeys.of("AVENIDA JUAREZ 10 COLONIA CENTRO"));
+        // Direcciones distintas nunca comparten clave: número exterior, interior, colonia o C.P.
+        assertThat(AddressKeys.of("Juárez 10")).isNotEqualTo(AddressKeys.of("Juárez 101"));
+        assertThat(AddressKeys.of("Juárez 10 int 2")).isNotEqualTo(AddressKeys.of("Juárez 10 int 3"));
+        assertThat(AddressKeys.of("Juárez 10, Centro, 62000")).isNotEqualTo(AddressKeys.of("Juárez 10, Norte, 62000"));
+        assertThat(AddressKeys.of("Juárez 10, Centro, 62000")).isNotEqualTo(AddressKeys.of("Juárez 10, Centro, 62900"));
+        // Parecidas pero no iguales: se avisa, no se unen
+        assertThat(AddressKeys.ambiguous("Avenida Juarez 10 Centro Jojutla", "Juarez 10 Centro Jojutla")).isTrue();
+        assertThat(AddressKeys.ambiguous("Avenida Juarez 10 Centro", "Calle Morelos 55 Norte")).isFalse();
+    }
+
+    @Test
+    void mismoNombreYTelefonoConOtroDomicilioEsOtraSucursal() {
+        Candidate a = Candidate.of("Refacciones", "Sur", "55 1234 5678", "Reforma 1", "06000");
+        assertThat(DuplicateDetector.compare(a, Candidate.of("Refacciones", "Sur", "5512345678", "Morelos 99", "62900"))).isEqualTo(Level.PROBABLE);
     }
 }

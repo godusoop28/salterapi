@@ -81,6 +81,7 @@ public class ManifestService {
     private final UserRepository users;
     private final AssignmentService assignmentService;
     private final ManifestPlanner planner;
+    private final GuideService guideService;
     private final RouteService routes;
     private final AuditService audit;
     private final NamedParameterJdbcTemplate jdbc;
@@ -90,8 +91,8 @@ public class ManifestService {
     public ManifestService(ManifestRepository manifests, ManifestGuideRepository manifestGuides, DispatchRepository dispatches,
                            GuideRepository guides, GuideMovementRepository movements, GuideStateMachine fsm, FolioService folios,
                            ShiftRepository shifts, SenderRepository senders, CourierRepository couriers, UserRepository users,
-                           AssignmentService assignmentService, ManifestPlanner planner, RouteService routes, AuditService audit,
-                           NamedParameterJdbcTemplate jdbc, Clock clock, ZoneId zone) {
+                           AssignmentService assignmentService, ManifestPlanner planner, GuideService guideService, RouteService routes,
+                           AuditService audit, NamedParameterJdbcTemplate jdbc, Clock clock, ZoneId zone) {
         this.manifests = manifests;
         this.manifestGuides = manifestGuides;
         this.dispatches = dispatches;
@@ -105,6 +106,7 @@ public class ManifestService {
         this.users = users;
         this.assignmentService = assignmentService;
         this.planner = planner;
+        this.guideService = guideService;
         this.routes = routes;
         this.audit = audit;
         this.jdbc = jdbc;
@@ -123,11 +125,11 @@ public class ManifestService {
     }
 
     @Transactional(readOnly = true)
-    public PageResponse<ManifestSummaryDto> search(Manifest.Status status, Long shiftId, Long senderId, Long routeId, LocalDate from,
-                                                   LocalDate to, Integer pageNumber, Integer size) {
+    public PageResponse<ManifestSummaryDto> search(Manifest.Status status, Long shiftId, Long senderId, Long routeId, Long createdById,
+                                                   LocalDate from, LocalDate to, Integer pageNumber, Integer size) {
         LocalDate f = from == null ? LocalDate.of(2000, 1, 1) : from;
         LocalDate t = to == null ? LocalDate.of(2999, 12, 31) : to;
-        var page = manifests.search(status, shiftId, senderId, routeId, f, t,
+        var page = manifests.search(status, shiftId, senderId, routeId, createdById, f, t,
                 Paging.of(pageNumber, size, Sort.by(Sort.Direction.DESC, "operationDate", "id")));
         Map<Long, Long> counts = new HashMap<>();
         if (!page.isEmpty()) {
@@ -193,8 +195,34 @@ public class ManifestService {
     @Transactional
     public void deleteDraft(Long id, Long version) {
         Manifest m = lockDraft(id, version);
-        audit.record("MANIFEST_DELETED", "MANIFEST", m.getId(), Map.of("number", m.getNumber()));
+        // Las guías provisionales (sin folio) se descartan con el manifiesto; las confirmadas quedan libres.
+        int discarded = discardDrafts(m, "Se eliminó el manifiesto " + m.getNumber() + " en preparación.");
+        audit.record("MANIFEST_DELETED", "MANIFEST", m.getId(), Map.of("number", m.getNumber(), "provisionalDiscarded", discarded));
         manifests.delete(m);
+    }
+
+    /**
+     * Cancela las guías PROVISIONALES del manifiesto en preparación (p. ej. se canceló la carga). Como nunca tomaron
+     * folio, el consecutivo no se pierde: los mismos números los toman las siguientes guías.
+     */
+    @Transactional
+    public ManifestDto discardProvisional(Long id, String reason, Long version) {
+        Manifest m = lockDraft(id, version);
+        String r = Text.trimToNull(reason) == null ? "Se cancelaron las guías provisionales del manifiesto " + m.getNumber() + "." : reason.trim();
+        int n = discardDrafts(m, r);
+        if (n == 0) throw ApiException.business("NO_PROVISIONAL", "El manifiesto no tiene guías provisionales.");
+        audit.record("MANIFEST_PROVISIONAL_DISCARDED", "MANIFEST", m.getId(), Map.of("number", m.getNumber(), "guides", n, "reason", r));
+        manifests.flush();
+        return get(m.getId());
+    }
+
+    private int discardDrafts(Manifest m, String reason) {
+        List<Long> ids = m.activeGuides().stream().filter(mg -> mg.getGuide().getStatus() == GuideStatus.BORRADOR)
+                .map(mg -> mg.getGuide().getId()).toList();
+        if (ids.isEmpty()) return 0;
+        for (Guide g : guides.lockAllById(ids)) guideService.discardProvisional(g, reason);
+        manifests.flush();
+        return ids.size();
     }
 
     /** Viaja / No viaja de una guía del manifiesto (sólo en preparación). Queda en el historial con motivo y responsable. */
@@ -219,6 +247,26 @@ public class ManifestService {
         return get(m.getId());
     }
 
+    @Transactional(readOnly = true)
+    public List<Ref> creators() {
+        return jdbc.query("select distinct u.id, u.full_name from manifests m join users u on u.id = m.created_by order by u.full_name",
+                Map.of(), (rs, i) -> new Ref(rs.getLong(1), rs.getString(2)));
+    }
+
+    /** Confirma las guías provisionales que viajan (folio en el orden del manifiesto) sin cerrar el manifiesto. */
+    @Transactional
+    public ManifestDto confirmGuides(Long id, Long version) {
+        Manifest m = lockDraft(id, version);
+        List<Long> ids = m.activeGuides().stream().filter(mg -> mg.isTravels() && mg.getGuide().getStatus() == GuideStatus.BORRADOR)
+                .map(mg -> mg.getGuide().getId()).toList();
+        if (ids.isEmpty()) throw ApiException.business("NO_PROVISIONAL", "El manifiesto no tiene guías provisionales por confirmar.");
+        guides.lockAllById(ids);
+        m.activeGuides().stream().filter(mg -> ids.contains(mg.getGuide().getId())).forEach(mg -> guideService.confirmFromManifest(mg.getGuide()));
+        audit.record("MANIFEST_GUIDES_CONFIRMED", "MANIFEST", m.getId(), Map.of("number", m.getNumber(), "guides", ids.size()));
+        manifests.flush();
+        return get(m.getId());
+    }
+
     @Transactional
     public ManifestDto close(Long id, Long version) {
         Manifest m = lockDraft(id, version);
@@ -227,10 +275,29 @@ public class ManifestService {
         List<Long> travelIds = active.stream().filter(ManifestGuide::isTravels).map(mg -> mg.getGuide().getId()).toList();
         if (travelIds.isEmpty()) throw ApiException.business("NOTHING_TRAVELS", "Ninguna guía del manifiesto está marcada como «Viaja».");
         List<Guide> locked = guides.lockAllById(travelIds);
-        List<String> invalid = locked.stream().filter(g -> g.getStatus() != GuideStatus.CONFIRMADA).map(Guide::displayReference).toList();
+        List<String> invalid = locked.stream().filter(g -> g.getStatus() != GuideStatus.CONFIRMADA && g.getStatus() != GuideStatus.BORRADOR)
+                .map(Guide::displayReference).toList();
         if (!invalid.isEmpty()) {
             throw ApiException.business("GUIDES_NOT_READY", "Estas guías ya no están confirmadas: " + String.join(", ", invalid) + ".")
                     .with("guides", invalid);
+        }
+        // Guías provisionales: toman su folio AHORA, en el orden del manifiesto (importadas y después las extemporáneas),
+        // así el manifiesto queda con un consecutivo continuo. Todo en esta transacción: si algo falla no se gasta ningún número.
+        Map<Long, Guide> byId = new HashMap<>();
+        locked.forEach(g -> byId.put(g.getId(), g));
+        int folios = 0;
+        for (ManifestGuide mg : active) {
+            Guide g = byId.get(mg.getGuide().getId());
+            if (g != null && g.getStatus() == GuideStatus.BORRADOR) {
+                guideService.confirmFromManifest(g);
+                folios++;
+            }
+        }
+        // Provisionales marcadas «No viaja»: salen del manifiesto sin folio y quedan como borrador.
+        for (ManifestGuide mg : active) {
+            if (!mg.isTravels() && mg.getGuide().getStatus() == GuideStatus.BORRADOR) {
+                planner.detach(guides.lockById(mg.getGuide().getId()).orElseThrow(), "No viaja: quedó como borrador, sin folio.");
+            }
         }
         for (Guide g : locked) {
             fsm.transition(g, GuideStatus.LISTA_SALIDA, MovementType.MANIFIESTO, null, null, Map.of("manifest", m.getNumber()));
@@ -239,7 +306,7 @@ public class ManifestService {
         m.setClosedAt(clock.instant());
         m.setClosedBy(users.getReferenceById(CurrentUser.get().userId()));
         audit.record("MANIFEST_CLOSED", "MANIFEST", m.getId(), Map.of("number", m.getNumber(), "guides", locked.size(),
-                "notTravelling", active.size() - locked.size()));
+                "notTravelling", active.size() - locked.size(), "foliosAssigned", folios));
         manifests.flush();
         return get(m.getId());
     }
@@ -411,6 +478,11 @@ public class ManifestService {
         if (!problems.isEmpty()) {
             throw ApiException.business("INVALID_GUIDES", "No se pueden incluir: " + String.join("; ", problems) + ".").with("problems", problems);
         }
+        for (ManifestGuide mg : m.activeGuides()) {
+            if (!ids.contains(mg.getGuide().getId())) {
+                fsm.record(mg.getGuide(), MovementType.MANIFIESTO_RETIRADA, null, null, Map.of("manifest", m.getNumber()));
+            }
+        }
         m.getGuides().removeIf(mg -> mg.isActive() && !ids.contains(mg.getGuide().getId()));
         manifests.flush();
         int pos = 1;
@@ -445,8 +517,13 @@ public class ManifestService {
         List<ManifestGuide> active = m.activeGuides();
         int travelling = 0, orders = 0, boxes = 0, pieces = 0, travellingPieces = 0;
         Map<String, Integer> byType = new LinkedHashMap<>();
+        int[] excel = new int[3], manual = new int[3];
         for (ManifestGuide mg : active) {
             Guide g = mg.getGuide();
+            int[] origin = g.getImportBatchId() != null ? excel : manual;
+            origin[0]++;
+            origin[1] += GuideService.orderNumbers(g.getOrderReference()).size();
+            origin[2] += g.pieces();
             orders += GuideService.orderNumbers(g.getOrderReference()).size();
             pieces += g.pieces();
             if (mg.isTravels()) {
@@ -482,10 +559,15 @@ public class ManifestService {
                         + " piezas están en otros manifiestos y " + b.piecesWithoutManifest() + " sin manifiesto.");
             }
         }
+        long provisional = active.stream().filter(mg -> mg.getGuide().getStatus() == GuideStatus.BORRADOR).count();
+        if (provisional > 0) {
+            warnings.add(provisional + " guía(s) provisionales: reciben su folio al confirmarlas o al cerrar el manifiesto, en el orden de la lista.");
+        }
         int notTravelling = active.size() - travelling;
         if (notTravelling > 0) warnings.add(notTravelling + " guía(s) marcadas «No viaja»: no se despacharán ni se contarán como despachadas.");
         return new ReviewDto(active.size(), travelling, notTravelling, orders, boxes, pieces, travellingPieces,
-                byType.entrySet().stream().map(e -> new TypeTotal(e.getKey(), e.getValue())).toList(), batches, changes, warnings);
+                byType.entrySet().stream().map(e -> new TypeTotal(e.getKey(), e.getValue())).toList(), batches, changes, warnings,
+                new ManifestDtos.Origin(excel[0], excel[1], excel[2]), new ManifestDtos.Origin(manual[0], manual[1], manual[2]));
     }
 
     private List<BatchComparison> batches(Long manifestId) {
@@ -515,6 +597,9 @@ public class ManifestService {
         List<GuideSummaryDto> history = m.getGuides().stream().filter(mg -> !mg.isActive()).map(mg -> GuideService.toSummary(mg.getGuide())).toList();
         int packages = active.stream().mapToInt(mg -> mg.getGuide().pieces()).sum();
         Map<Long, Ref> userRefs = new HashMap<>();
+        Map<Long, String> estimated = m.getStatus() != Manifest.Status.BORRADOR ? Map.of()
+                : guideService.estimateFolios(active.stream().filter(ManifestGuide::isTravels).map(ManifestGuide::getGuide)
+                        .filter(g -> g.getStatus() == GuideStatus.BORRADOR).toList());
         List<EntryDto> entries = m.getGuides().stream().map(mg -> {
             Guide g = mg.getGuide();
             Map<String, Integer> types = new LinkedHashMap<>();
@@ -522,7 +607,8 @@ public class ManifestService {
             Ref changedBy = mg.getTravelChangedBy() == null ? null
                     : userRefs.computeIfAbsent(mg.getTravelChangedBy(), uid -> users.findById(uid).map(ManifestService::userRef).orElse(null));
             return new EntryDto(g.getId(), g.getFolio(), mg.isTravels(), mg.isActive(), mg.getTravelReason(), changedBy, mg.getTravelChangedAt(),
-                    GuideService.orderNumbers(g.getOrderReference()).size(), types);
+                    GuideService.orderNumbers(g.getOrderReference()).size(), types,
+                    mg.isActive() && g.getStatus() == GuideStatus.BORRADOR, estimated.get(g.getId()));
         }).toList();
         DispatchDto dispatch = dispatches.findByManifestId(m.getId()).map(d -> new DispatchDto(d.getDispatchedAt(),
                 users.findById(d.getDispatchedBy()).map(ManifestService::userRef).orElse(null), d.getCourierId(),
@@ -530,7 +616,14 @@ public class ManifestService {
                 d.getVehicle(), d.getNotes(), d.getGuideCount())).orElse(null);
         List<String> actions = new ArrayList<>();
         if (p.has(Permission.MANIFESTS_MANAGE)) {
-            if (m.getStatus() == Manifest.Status.BORRADOR) actions.addAll(List.of("EDIT", "CLOSE", "DELETE", "TRAVEL"));
+            if (m.getStatus() == Manifest.Status.BORRADOR) {
+                actions.addAll(List.of("EDIT", "CLOSE", "DELETE", "TRAVEL"));
+                if (p.has(Permission.GUIDES_CREATE)) actions.add("ADD_GUIDE");
+                if (active.stream().anyMatch(mg -> mg.getGuide().getStatus() == GuideStatus.BORRADOR)) {
+                    actions.add("DISCARD_PROVISIONAL");
+                    if (p.has(Permission.GUIDES_CONFIRM)) actions.add("CONFIRM_GUIDES");
+                }
+            }
             if (m.getStatus() == Manifest.Status.CERRADO) actions.add("REOPEN");
         }
         if (m.getStatus() == Manifest.Status.CERRADO && m.getAuthorizedAt() == null && p.has(Permission.DISPATCH_AUTHORIZE)) actions.add("AUTHORIZE");

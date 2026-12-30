@@ -44,9 +44,10 @@ public class ReportController {
                                          @RequestParam(required = false) String destination,
                                          @RequestParam(required = false) String client, @RequestParam(required = false) String subRoute,
                                          @RequestParam(required = false) Long shippingRouteId, @RequestParam(required = false) Long manifestId,
-                                         @RequestParam(required = false) String folio) {
+                                         @RequestParam(required = false) String folio,
+                                         @RequestParam(required = false) String branch) {
         return service.summary(new ReportService.Filter(from, to, senderId, shiftId, courierId, status, destination, client, subRoute,
-                shippingRouteId, manifestId, folio));
+                shippingRouteId, manifestId, folio, branch));
     }
 
     @GetMapping("/today")
@@ -69,9 +70,10 @@ public class ReportController {
                                          @RequestParam(required = false) String destination,
                                          @RequestParam(required = false) String client, @RequestParam(required = false) String subRoute,
                                          @RequestParam(required = false) Long shippingRouteId, @RequestParam(required = false) Long manifestId,
-                                         @RequestParam(required = false) String folio) {
+                                         @RequestParam(required = false) String folio,
+                                         @RequestParam(required = false) String branch) {
         ReportService.Filter f = new ReportService.Filter(from, to, senderId, shiftId, courierId, status, destination, client, subRoute,
-                shippingRouteId, manifestId, folio);
+                shippingRouteId, manifestId, folio, branch);
         List<Map<String, Object>> rows = service.guideRows(f);
         ReportService.Summary s = service.summary(f);
         String title = "Periodo " + s.from() + " a " + s.to();

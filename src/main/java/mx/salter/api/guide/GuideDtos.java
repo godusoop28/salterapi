@@ -72,7 +72,7 @@ public final class GuideDtos {
             @Valid NewRecipientInput newRecipient,
             /** Referencia CD (documento de origen). No es la subruta. */
             @Size(max = 80) String cdReference,
-            @Size(max = 80) String orderReference,
+            @Size(max = 500) String orderReference,
             /**
              * Piezas declaradas (opcional). Las piezas se calculan como la suma de los bultos; si se envía y no coincide
              * con esa suma la solicitud se rechaza (PACKAGE_COUNT_MISMATCH).
@@ -92,7 +92,12 @@ public final class GuideDtos {
             /** Ruta de embarque. Si se omite se usa la predeterminada del remitente. */
             Long shippingRouteId,
             /** Obligatorio si la ruta elegida es distinta de la predeterminada (requiere ROUTES_REASSIGN). */
-            @Size(max = 500) String routeChangeReason) {
+            @Size(max = 500) String routeChangeReason,
+            /**
+             * Guía extemporánea: se agrega PROVISIONAL al final de este manifiesto en preparación (toma su ruta) y recibe
+             * el folio al cerrarlo, en el mismo consecutivo. Requiere MANIFESTS_MANAGE. Ignora {@code confirm}.
+             */
+            Long manifestId) {
         public GuideRequest {
             items = items == null ? List.of() : items;
         }
@@ -100,13 +105,20 @@ public final class GuideDtos {
 
     public record ReasonRequest(@NotBlank(message = "Indica el motivo") @Size(max = 500) String reason) {}
 
+    /** Traslado físico entre locales o centros: no cambia la ruta, el estado ni los datos de la guía. */
+    public record TransferRequest(@NotBlank(message = "Indica el local de destino") @Size(max = 160) String location,
+                                  @NotBlank(message = "Indica el motivo del traslado") @Size(max = 500) String reason, Long version) {}
+
+    /** Punto de entrega del catálogo (nunca se inventa: null si no se ha capturado). */
+    public record LocationDto(BigDecimal latitude, BigDecimal longitude, boolean verified) {}
+
     public record NoteRequest(@NotBlank @Size(max = 1000) String notes, @Size(max = 160) String location) {}
 
     public record CorrectionRequest(
             @NotBlank(message = "Indica el motivo de la corrección") @Size(max = 500) String reason,
             @Valid NewRecipientInput recipient,
             @Size(max = 80) String cdReference,
-            @Size(max = 80) String orderReference,
+            @Size(max = 500) String orderReference,
             @Min(1) @Max(9999) Integer packageCount,
             @Valid ShippingInput shipping,
             @Size(max = 50) List<@Valid ItemInput> items,
@@ -167,7 +179,8 @@ public final class GuideDtos {
                            Instant confirmedAt, Ref confirmedBy, Instant cancelledAt, Ref cancelledBy, String cancelReason,
                            ManifestRef manifest, AssignmentDto assignment, ReceptionDto reception, DeliveryDto delivery,
                            Long openIncidentId, List<MovementDto> movements, List<String> allowedActions, long version,
-                           String subRoute, Ref shippingRoute, List<PackageDto> packages, Long importBatchId) {}
+                           String subRoute, Ref shippingRoute, List<PackageDto> packages, Long importBatchId,
+                           String currentLocation, LocationDto location) {}
 
     public record CreateResult(GuideDto guide, boolean created) {}
 }

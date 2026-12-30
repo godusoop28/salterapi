@@ -160,6 +160,11 @@ public class GuideService {
         return f;
     }
 
+    @Transactional(readOnly = true)
+    public List<String> locations() {
+        return guides.findLocations();
+    }
+
     /** Guía visible para el usuario actual, con bloqueo de escritura para operar sobre ella. */
     @Transactional
     public Guide lockAccessible(Long id) {
@@ -179,6 +184,12 @@ public class GuideService {
 
     @Transactional
     public CreateResult create(GuideRequest req) {
+        return create(req, false);
+    }
+
+    /** {@code routeAuthorized}: la ruta distinta de la predeterminada ya la autorizó y registró quien tenía permiso. */
+    @Transactional
+    public CreateResult create(GuideRequest req, boolean routeAuthorized) {
         SalterPrincipal p = CurrentUser.get();
         if (req.clientRequestId() != null) {
             var existing = guides.findByCreatedByIdAndClientRequestId(p.userId(), req.clientRequestId());
@@ -201,12 +212,24 @@ public class GuideService {
                 req.shipping() != null && Boolean.TRUE.equals(req.shipping().weightNotApplicable()));
         applyShipping(g, s, req.shipping(), false);
         applyRecipientDefaults(g);
-        Map<String, Object> routeChange = applyRoute(g, s, req.shippingRouteId(), req.routeChangeReason());
+        mx.salter.api.manifest.Manifest target = null;
+        if (req.manifestId() != null) {
+            // Guía extemporánea agregada a mano al manifiesto en preparación: toma la ruta del manifiesto.
+            CurrentUser.require(Permission.MANIFESTS_MANAGE);
+            target = planner.lockOpen(req.manifestId());
+            if (target.getSender() != null && !target.getSender().getId().equals(s.getId())) {
+                throw ApiException.business("OTHER_SENDER", "El manifiesto " + target.getNumber() + " es del remitente " + target.getSender().getName() + ".");
+            }
+        }
+        Map<String, Object> routeChange = null;
+        if (target != null && target.getShippingRoute() != null) g.setShippingRoute(target.getShippingRoute());
+        else routeChange = applyRoute(g, s, req.shippingRouteId(), req.routeChangeReason(), routeAuthorized);
         guides.saveAndFlush(g);
         fsm.record(g, MovementType.CREACION, null, null, null);
         if (routeChange != null) fsm.record(g, MovementType.CAMBIO_RUTA, req.routeChangeReason(), null, routeChange);
         audit.record("GUIDE_CREATED", "GUIDE", g.getId(), Map.of("senderId", s.getId(), "oneTimeRecipient", g.isRcptOneTime()));
-        if (req.confirm()) doConfirm(g);
+        if (target != null) makeProvisional(g, target);
+        else if (req.confirm()) doConfirm(g);
         return new CreateResult(toDto(g), true);
     }
 
@@ -224,6 +247,8 @@ public class GuideService {
         if (req.confirm() && !p.has(Permission.GUIDES_CONFIRM)) {
             throw ApiException.forbidden("No tienes permiso para confirmar guías.");
         }
+        var provisionalIn = manifestGuides.findByGuideIdAndActiveTrue(g.getId()).map(mg -> mg.getManifest()).orElse(null);
+        if (req.confirm() && provisionalIn != null) throw provisionalError(provisionalIn);
         if (!req.allowDuplicateOrder()) rejectDuplicateOrders(g.getSender().getId(), req.orderReference(), g.getId());
         Sender s = req.senderId() == null || req.senderId().equals(g.getSender().getId())
                 ? g.getSender() : senders.requireAccessible(req.senderId());
@@ -236,7 +261,9 @@ public class GuideService {
         applyShipping(g, s, req.shipping(), false);
         applyRecipientDefaults(g);
         Long previousRoute = g.getShippingRoute() == null ? null : g.getShippingRoute().getId();
-        Map<String, Object> routeChange = applyRoute(g, s, req.shippingRouteId(), req.routeChangeReason());
+        // Provisional: sigue en su manifiesto (y en su ruta) hasta que se cierre.
+        Map<String, Object> routeChange = provisionalIn != null ? null : applyRoute(g, s, req.shippingRouteId(), req.routeChangeReason(), false);
+        if (provisionalIn != null) validateForConfirmation(g);
         fsm.record(g, MovementType.EDICION, null, null, null);
         if (routeChange != null && !Objects.equals(previousRoute, g.getShippingRoute() == null ? null : g.getShippingRoute().getId())) {
             fsm.record(g, MovementType.CAMBIO_RUTA, req.routeChangeReason(), null, routeChange);
@@ -258,12 +285,85 @@ public class GuideService {
         if (!p.has(Permission.GUIDES_VIEW_ALL) && !g.getCreatedBy().getId().equals(p.userId())) {
             throw ApiException.forbidden("Sólo puedes confirmar tus propias guías.");
         }
+        var provisionalIn = manifestGuides.findByGuideIdAndActiveTrue(g.getId()).map(mg -> mg.getManifest()).orElse(null);
+        if (provisionalIn != null) throw provisionalError(provisionalIn);
         doConfirm(g);
         guides.flush();
         return toDto(g);
     }
 
     private void doConfirm(Guide g) {
+        assignFolio(g);
+        // Se incorpora al manifiesto EN PREPARACIÓN de su ruta de embarque (no lo cierra ni lo despacha).
+        planner.attach(g);
+    }
+
+    private static ApiException provisionalError(mx.salter.api.manifest.Manifest m) {
+        return ApiException.business("PROVISIONAL_GUIDE", "La guía es provisional del manifiesto " + m.getNumber()
+                + ": recibe su folio al cerrar (confirmar) el manifiesto, en el consecutivo del manifiesto.");
+    }
+
+    /**
+     * Guía PROVISIONAL: borrador sin folio dentro del manifiesto en preparación ({@code target}, o el de su ruta).
+     * Se valida desde ahora que tenga lo necesario para confirmarse, para que el cierre del manifiesto no falle.
+     *
+     * @return el manifiesto, o vacío si la guía no tiene ruta de embarque (queda como borrador normal)
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public java.util.Optional<mx.salter.api.manifest.Manifest> makeProvisional(Guide g, mx.salter.api.manifest.Manifest target) {
+        if (g.getStatus() != GuideStatus.BORRADOR) throw ApiException.business("NOT_DRAFT", "Sólo un borrador puede ser provisional.");
+        validateForConfirmation(g);
+        return planner.attachProvisional(g, target);
+    }
+
+    /** Cierre del manifiesto: la guía provisional toma su folio (ya está en el manifiesto; no se vuelve a agrupar). */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void confirmFromManifest(Guide g) {
+        try {
+            assignFolio(g);
+        } catch (ApiException e) {
+            throw ApiException.business(e.getCode(), "Guía " + g.displayReference() + " (" + g.getRcptName() + "): " + e.getMessage());
+        }
+    }
+
+    /**
+     * Descarta una guía provisional (cancelar la importación o el manifiesto): se retira del manifiesto y se cancela.
+     * Nunca tuvo folio, así que el consecutivo no se pierde: lo toma la siguiente guía. Se libera su identificador de
+     * solicitud para que el mismo archivo pueda volver a importarse.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void discardProvisional(Guide g, String reason) {
+        if (g.getStatus() != GuideStatus.BORRADOR) return;
+        planner.detach(g, reason);
+        cancelDraft(g, reason, CurrentUser.get().userId());
+    }
+
+    private void cancelDraft(Guide g, String reason, Long userId) {
+        fsm.transition(g, GuideStatus.CANCELADA, MovementType.CANCELACION, reason, null, null);
+        g.setCancelledAt(clock.instant());
+        g.setCancelledBy(users.getReferenceById(userId));
+        g.setCancelReason(reason.trim());
+        g.setClientRequestId(null);
+        audit.record("GUIDE_CANCELLED", "GUIDE", g.getId(), Map.of("from", GuideStatus.BORRADOR.name(), "reason", reason.trim()));
+        guides.flush();
+    }
+
+    /** Folios estimados de guías provisionales, en el orden dado (siguiente número de cada juego de siglas). */
+    @Transactional(readOnly = true)
+    public Map<Long, String> estimateFolios(List<Guide> provisionalInOrder) {
+        int padding = folioDigits();
+        Map<String, Long> next = new java.util.HashMap<>();
+        Map<Long, String> out = new LinkedHashMap<>();
+        for (Guide g : provisionalInOrder) {
+            String prefix = GuidePrefix.of(g.getSender());
+            long v = next.computeIfAbsent(prefix, folios::peekGuide);
+            out.put(g.getId(), FolioService.formatGuide(prefix, v, padding));
+            next.put(prefix, v + 1);
+        }
+        return out;
+    }
+
+    private void assignFolio(Guide g) {
         validateForConfirmation(g);
         if (!g.getStatus().canTransitionTo(GuideStatus.CONFIRMADA)) {
             throw ApiException.business("INVALID_TRANSITION", "La guía no se puede confirmar en su estado actual.");
@@ -280,8 +380,6 @@ public class GuideService {
         g.setConfirmedBy(users.getReferenceById(CurrentUser.get().userId()));
         audit.record("GUIDE_CONFIRMED", "GUIDE", g.getId(), Map.of("folio", g.getFolio()));
         guides.flush();
-        // Se incorpora al manifiesto EN PREPARACIÓN de su ruta de embarque (no lo cierra ni lo despacha).
-        planner.attach(g);
     }
 
     @Transactional
@@ -292,7 +390,15 @@ public class GuideService {
         if (!ownDraft && !p.has(Permission.GUIDES_CANCEL)) {
             throw ApiException.forbidden("No tienes permiso para cancelar esta guía.");
         }
-        manifestGuides.findByGuideIdAndActiveTrue(g.getId()).ifPresent(mg -> {
+        var inManifest = manifestGuides.findByGuideIdAndActiveTrue(g.getId());
+        if (inManifest.isPresent() && g.getStatus() == GuideStatus.BORRADOR
+                && inManifest.get().getManifest().getStatus() == mx.salter.api.manifest.Manifest.Status.BORRADOR) {
+            // Provisional: se retira del manifiesto en preparación y se cancela (no tenía folio).
+            planner.detach(g, reason);
+            cancelDraft(g, reason, p.userId());
+            return toDto(g);
+        }
+        inManifest.ifPresent(mg -> {
             throw ApiException.business("IN_MANIFEST", "La guía pertenece al manifiesto " + mg.getManifest().getNumber()
                     + ". Retírala del manifiesto antes de cancelarla.");
         });
@@ -389,9 +495,32 @@ public class GuideService {
         if (oldManifest != null) meta.put("manifiestoAnterior", oldManifest);
         if (g.getStatus() == GuideStatus.CONFIRMADA) {
             planner.attach(g).ifPresent(m -> meta.put("manifiestoNuevo", m.getNumber()));
+        } else if (g.getStatus() == GuideStatus.BORRADOR && oldManifest != null) {
+            planner.attachProvisional(g, null).ifPresent(m -> meta.put("manifiestoNuevo", m.getNumber()));
         }
         fsm.record(g, MovementType.CAMBIO_RUTA, req.reason(), null, meta);
         audit.record("GUIDE_ROUTE_CHANGED", "GUIDE", g.getId(), meta);
+        guides.flush();
+        return toDto(g);
+    }
+
+    /** Traslado entre locales o centros: queda dónde estaba, a dónde va, quién, cuándo y por qué. */
+    @Transactional
+    public GuideDto transfer(Long id, GuideDtos.TransferRequest req) {
+        CurrentUser.require(Permission.ROUTES_REASSIGN);
+        Guide g = lockAccessible(id);
+        checkVersion(g, req.version());
+        if (g.getStatus() == GuideStatus.BORRADOR || g.getStatus().isTerminal()) {
+            throw ApiException.business("NOT_TRANSFERABLE", "La guía está «" + g.getStatus().getLabel() + "»: no se puede trasladar.");
+        }
+        String from = g.getCurrentLocation(), to = req.location().trim();
+        if (to.equalsIgnoreCase(from)) throw ApiException.business("NO_CHANGES", "La guía ya está en " + from + ".");
+        g.setCurrentLocation(to);
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("localAnterior", from == null ? "Sin registrar" : from);
+        meta.put("localNuevo", to);
+        fsm.record(g, MovementType.TRASLADO, req.reason(), to, meta);
+        audit.record("GUIDE_TRANSFERRED", "GUIDE", g.getId(), meta);
         guides.flush();
         return toDto(g);
     }
@@ -410,7 +539,7 @@ public class GuideService {
      *
      * @return metadatos del cambio para el historial, o null si se usó la ruta predeterminada
      */
-    private Map<String, Object> applyRoute(Guide g, Sender s, Long requestedId, String reason) {
+    private Map<String, Object> applyRoute(Guide g, Sender s, Long requestedId, String reason, boolean authorized) {
         mx.salter.api.route.ShippingRoute def = s.getDefaultShippingRoute();
         if (requestedId == null) {
             // Sin ruta predeterminada: la de la RUTA del destinatario (ej. 74), si está dada de alta.
@@ -423,7 +552,7 @@ public class GuideService {
         mx.salter.api.route.ShippingRoute chosen = routeService.requireActive(requestedId);
         g.setShippingRoute(chosen);
         if (def == null || def.getId().equals(chosen.getId())) return null;
-        if (!CurrentUser.get().has(Permission.ROUTES_REASSIGN)) {
+        if (!authorized && !CurrentUser.get().has(Permission.ROUTES_REASSIGN)) {
             throw ApiException.forbidden("No tienes autorización para cambiar la ruta de embarque predeterminada (" + def.getCode() + ").");
         }
         if (reason == null || reason.isBlank()) {
@@ -672,6 +801,11 @@ public class GuideService {
         return t == null ? null : t.toUpperCase();
     }
 
+    /** Campos obligatorios configurados para confirmar (guide.requiredFields). */
+    public List<String> requiredFields() {
+        return java.util.Arrays.stream(settings.get("guide.requiredFields", "").split(",")).map(String::trim).filter(x -> !x.isEmpty()).toList();
+    }
+
     private void validateForConfirmation(Guide g) {
         List<String> missing = new ArrayList<>();
         if (g.getRcptName() == null || g.getRcptName().isBlank()) missing.add("nombre del destinatario");
@@ -838,7 +972,9 @@ public class GuideService {
                 allowedActions(p, g, mg != null, asg != null), g.getVersion(), g.getSubRoute(), routeRef(g.getShippingRoute()),
                 packages.findByGuideIdOrderByIdAsc(g.getId()).stream()
                         .map(x -> new GuideDtos.PackageDto(x.getLpn(), x.getPackageType(), x.getOrderNumber())).toList(),
-                g.getImportBatchId());
+                g.getImportBatchId(), g.getCurrentLocation(),
+                g.getRecipient() == null || g.getRecipient().getLatitude() == null ? null
+                        : new GuideDtos.LocationDto(g.getRecipient().getLatitude(), g.getRecipient().getLongitude(), g.getRecipient().isLocationVerified()));
     }
 
     private static Ref ref(User u) {
@@ -850,13 +986,16 @@ public class GuideService {
         boolean own = g.getCreatedBy().getId().equals(p.userId());
         GuideStatus s = g.getStatus();
         if (s == GuideStatus.BORRADOR && (own || p.has(Permission.GUIDES_VIEW_ALL)) && p.has(Permission.GUIDES_CREATE)) a.add("EDIT");
-        if (s == GuideStatus.BORRADOR && p.has(Permission.GUIDES_CONFIRM) && (own || p.has(Permission.GUIDES_VIEW_ALL))) a.add("CONFIRM");
-        if (s.canTransitionTo(GuideStatus.CANCELADA) && !inManifest && (p.has(Permission.GUIDES_CANCEL) || (own && s == GuideStatus.BORRADOR))) a.add("CANCEL");
+        // Provisional (borrador en un manifiesto): el folio lo da el cierre del manifiesto, no se confirma suelta.
+        if (s == GuideStatus.BORRADOR && !inManifest && p.has(Permission.GUIDES_CONFIRM) && (own || p.has(Permission.GUIDES_VIEW_ALL))) a.add("CONFIRM");
+        if (s.canTransitionTo(GuideStatus.CANCELADA) && (!inManifest || s == GuideStatus.BORRADOR)
+                && (p.has(Permission.GUIDES_CANCEL) || (own && s == GuideStatus.BORRADOR))) a.add("CANCEL");
         if (s == GuideStatus.CONFIRMADA && "ADMIN".equals(p.roleCode()) && p.has(Permission.GUIDES_CORRECT)) a.add("CORRECT");
         if ((s == GuideStatus.BORRADOR || s == GuideStatus.CONFIRMADA || s == GuideStatus.RETENIDA) && p.has(Permission.ROUTES_REASSIGN)
                 && (!inManifest || manifestGuides.findByGuideIdAndActiveTrue(g.getId()).map(x -> x.getManifest().getStatus() == mx.salter.api.manifest.Manifest.Status.BORRADOR).orElse(true))) {
             a.add("CHANGE_ROUTE");
         }
+        if (s != GuideStatus.BORRADOR && !s.isTerminal() && p.has(Permission.ROUTES_REASSIGN)) a.add("TRANSFER");
         if (s.canTransitionTo(GuideStatus.RETENIDA) && p.has(Permission.GUIDES_HOLD)) a.add("HOLD");
         if (s == GuideStatus.RETENIDA && p.has(Permission.GUIDES_HOLD)) a.add("RELEASE");
         if (s == GuideStatus.EN_TRANSITO && p.has(Permission.RECEPTION_CONFIRM)) a.add("RECEIVE");

@@ -44,9 +44,15 @@ public final class ManifestDtos {
 
     /** Renglón del manifiesto: guía, Viaja / No viaja y quién lo cambió. */
     public record EntryDto(Long guideId, String folio, boolean travels, boolean active, String travelReason, Ref travelChangedBy,
-                           Instant travelChangedAt, int orders, Map<String, Integer> piecesByType) {}
+                           Instant travelChangedAt, int orders, Map<String, Integer> piecesByType,
+                           /** Borrador sin folio: lo recibe al cerrar el manifiesto. */
+                           boolean provisional,
+                           /** Folio que tomaría si el manifiesto se cerrara ahora (orientativo; el real se asigna al cerrar). */
+                           String estimatedFolio) {}
 
     public record TypeTotal(String type, int quantity) {}
+
+    public record DiscardRequest(@jakarta.validation.constraints.Size(max = 500) String reason, Long version) {}
 
     /** Comparación contra el archivo/lote de origen (cuando las guías vienen de una importación). */
     public record BatchComparison(Long batchId, String fileName, String load, Integer declaredPackages, int piecesInManifest,
@@ -57,7 +63,11 @@ public final class ManifestDtos {
     /** Resumen de revisión antes de cerrar/autorizar. Sólo cuentan como despachables las guías que viajan. */
     public record ReviewDto(int guides, int travelling, int notTravelling, int orders, int boxes, int pieces, int travellingPieces,
                             List<TypeTotal> piecesByType, List<BatchComparison> batches, List<RouteChange> routeChanges,
-                            List<String> warnings) {}
+                            List<String> warnings,
+                            /** Guías que vienen de un Excel y guías capturadas a mano, por separado. */
+                            Origin excel, Origin manual) {}
+
+    public record Origin(int guides, int orders, int pieces) {}
 
     public record ManifestDto(Long id, String number, Manifest.Status status, LocalDate operationDate, Ref shift, Ref sender,
                               String notes, Ref createdBy, Instant createdAt, Instant closedAt, Ref closedBy,

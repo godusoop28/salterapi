@@ -8,7 +8,8 @@ import mx.salter.api.common.Text;
 /**
  * Reglas de duplicados (no dependen sólo del nombre):
  * <ul>
- *   <li>EXACTO: mismo nombre normalizado y (mismo teléfono o misma calle + código postal).</li>
+ *   <li>EXACTO: mismo nombre normalizado y (misma calle + código postal, o mismo teléfono sin domicilios distintos).
+ *       Misma razón social y teléfono con OTRO domicilio es otra sucursal, no un duplicado.</li>
  *   <li>PROBABLE: mismo teléfono con otro nombre, o mismo nombre sin teléfono/dirección coincidentes.</li>
  * </ul>
  * Las reglas son PROVISIONALES y se documentan en PENDIENTES_CLIENTE.md.
@@ -37,7 +38,8 @@ public final class DuplicateDetector {
         boolean samePhone = a.phoneDigits() != null && a.phoneDigits().equals(b.phoneDigits());
         boolean sameAddress = !a.streetKey().isEmpty() && a.streetKey().equals(b.streetKey())
                 && Objects.equals(a.zip(), b.zip());
-        if (sameName && (samePhone || sameAddress)) return Level.EXACT;
+        boolean otherAddress = !a.streetKey().isEmpty() && !b.streetKey().isEmpty() && !sameAddress;
+        if (sameName && (sameAddress || (samePhone && !otherAddress))) return Level.EXACT;
         if (samePhone || sameName) return Level.PROBABLE;
         return Level.NONE;
     }

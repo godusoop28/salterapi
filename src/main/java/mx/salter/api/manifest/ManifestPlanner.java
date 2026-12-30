@@ -70,15 +70,48 @@ public class ManifestPlanner {
     public Optional<Manifest> attach(Guide g) {
         if (!autoGroupEnabled() || g.getShippingRoute() == null) return Optional.empty();
         if (manifestGuides.findByGuideIdAndActiveTrue(g.getId()).isPresent()) return Optional.empty();
-        Manifest m = openFor(g.getShippingRoute());
+        return Optional.of(append(openFor(g.getShippingRoute()), g, false));
+    }
+
+    /**
+     * Agrega una guía PROVISIONAL (borrador, sin folio) al final del manifiesto en preparación indicado, o al de su
+     * ruta si {@code target} es null. Recibe su folio cuando se cierra el manifiesto, en el orden del manifiesto.
+     * No depende de la agrupación automática: es una acción explícita (importación o captura extemporánea).
+     *
+     * @return el manifiesto, o vacío si la guía no tiene ruta de embarque y no se indicó manifiesto
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<Manifest> attachProvisional(Guide g, Manifest target) {
+        var current = manifestGuides.findByGuideIdAndActiveTrue(g.getId());
+        if (current.isPresent()) return Optional.of(current.get().getManifest());
+        Manifest m = target;
+        if (m == null) {
+            if (g.getShippingRoute() == null) return Optional.empty();
+            m = openFor(g.getShippingRoute());
+        }
+        return Optional.of(append(m, g, true));
+    }
+
+    /** Manifiesto EN PREPARACIÓN bloqueado para agregarle guías. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Manifest lockOpen(Long id) {
+        Manifest m = manifests.lockById(id).orElseThrow(() -> ApiException.notFound("Manifiesto"));
+        if (m.getStatus() != Manifest.Status.BORRADOR) {
+            throw ApiException.business("NOT_DRAFT", "El manifiesto " + m.getNumber() + " ya no está en preparación: no se le pueden agregar guías.");
+        }
+        return m;
+    }
+
+    private Manifest append(Manifest m, Guide g, boolean provisional) {
         int pos = manifestGuides.maxPosition(m.getId()) + 1;
         m.getGuides().add(new ManifestGuide(m, g, pos));
         manifests.flush();
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("manifest", m.getNumber());
-        meta.put("route", g.getShippingRoute().getCode());
-        fsm.record(g, MovementType.MANIFIESTO_ASIGNADO, null, null, meta);
-        return Optional.of(m);
+        if (g.getShippingRoute() != null) meta.put("route", g.getShippingRoute().getCode());
+        if (provisional) meta.put("provisional", true);
+        fsm.record(g, MovementType.MANIFIESTO_ASIGNADO, provisional ? "Provisional: recibe su folio al confirmarse en el manifiesto." : null, null, meta);
+        return m;
     }
 
     /**

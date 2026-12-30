@@ -16,7 +16,11 @@ public interface GuideRepository extends JpaRepository<Guide, Long>, JpaSpecific
 
     Optional<Guide> findByCreatedByIdAndClientRequestId(Long userId, UUID clientRequestId);
 
+    Optional<Guide> findFirstByClientRequestIdAndStatusNotOrderById(UUID clientRequestId, GuideStatus status);
+
     Optional<Guide> findByFolioIgnoreCase(String folio);
+
+    List<Guide> findByImportBatchIdAndStatusOrderById(Long importBatchId, GuideStatus status);
 
     /** Guías vigentes (no canceladas) del remitente cuyo número de pedido contiene el texto dado. */
     @Query("""
@@ -27,6 +31,9 @@ public interface GuideRepository extends JpaRepository<Guide, Long>, JpaSpecific
     @EntityGraph(attributePaths = {"items", "shift", "createdBy", "confirmedBy", "cancelledBy"})
     @Query("select g from Guide g where g.id = :id")
     Optional<Guide> findDetailed(@Param("id") Long id);
+
+    @Query("select distinct g.currentLocation from Guide g where g.currentLocation is not null order by g.currentLocation")
+    List<String> findLocations();
 
     /** Bloqueo pesimista para operaciones de estado concurrentes (despacho, recepción, entrega). */
     @Lock(LockModeType.PESSIMISTIC_WRITE)

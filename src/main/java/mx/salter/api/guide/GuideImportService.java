@@ -21,6 +21,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import mx.salter.api.common.AddressDto;
+import mx.salter.api.common.AddressKeys;
 import mx.salter.api.common.ApiException;
 import mx.salter.api.common.Text;
 import mx.salter.api.recipient.Recipient;
@@ -60,13 +61,16 @@ public class GuideImportService {
     private final mx.salter.api.recipient.RecipientService recipientService;
     private final GuideImportBatchRepository batches;
     private final GuidePackageRepository packageRepo;
+    private final mx.salter.api.manifest.ManifestGuideRepository manifestGuides;
     private final mx.salter.api.audit.AuditService audit;
     private final org.springframework.transaction.support.TransactionTemplate tx;
 
     public GuideImportService(SenderService senders, RecipientRepository recipients, GuideRepository guides, GuideService guideService,
                               mx.salter.api.recipient.RecipientService recipientService, GuideImportBatchRepository batches,
                               GuidePackageRepository packageRepo, mx.salter.api.audit.AuditService audit,
-                              org.springframework.transaction.PlatformTransactionManager txManager) {
+                              org.springframework.transaction.PlatformTransactionManager txManager,
+                              mx.salter.api.manifest.ManifestGuideRepository manifestGuides) {
+        this.manifestGuides = manifestGuides;
         this.senders = senders;
         this.recipients = recipients;
         this.guides = guides;
@@ -88,12 +92,19 @@ public class GuideImportService {
                               int packages, List<TypeCount> types, List<String> lpns, String route, String notes,
                               String matchType, RecipientDto recipient, List<RecipientDto> suggestions,
                               Long existingGuideId, String existingFolio, List<String> duplicateOrders,
-                              List<PackageLine> packageLines, String suggestedSubRoute) {}
+                              List<PackageLine> packageLines, String suggestedSubRoute,
+                              /** Sucursal: mismo cliente con otra dirección de entrega en el archivo (1..branchCount); null si sólo hay una. */
+                              Integer branch, int branchCount,
+                              /** Dudas para validación humana (direcciones parecidas, sin dirección, distinta al catálogo). */
+                              List<String> warnings) {}
+
+    /** Renglón del archivo que NO se tomó como cliente (firma del chofer, cierre, etc.), para que el usuario lo verifique. */
+    public record IgnoredRow(int row, String text, String reason) {}
 
     public record ImportPreview(String fileName, Long senderId, String senderName, String load, String route,
                                 Integer declaredPackages, int totalPackages, String defaultDestination, List<ImportGroup> groups,
                                 /** Identificador del archivo (carga o huella): agrupa las guías en un lote y evita duplicados. */
-                                String fileKey, Long defaultShippingRouteId) {}
+                                String fileKey, Long defaultShippingRouteId, List<IgnoredRow> ignoredRows) {}
 
     // ─────────── Confirmación masiva ───────────
 
@@ -113,7 +124,7 @@ public class GuideImportService {
             Long recipientId,
             @jakarta.validation.constraints.NotBlank(message = "Falta el nombre del cliente") @jakarta.validation.constraints.Size(max = 120) String clientName,
             @jakarta.validation.Valid AddressDto address,
-            @jakarta.validation.constraints.Size(max = 80) String orders,
+            @jakarta.validation.constraints.Size(max = 500) String orders,
             @jakarta.validation.constraints.Size(max = 20) String route,
             @jakarta.validation.constraints.Size(max = 20) String subRoute,
             @jakarta.validation.constraints.Pattern(regexp = "^([A-Za-z]{2,5})?$", message = "Destino: 2 a 5 letras") String destinationCode,
@@ -137,8 +148,15 @@ public class GuideImportService {
     public record CommitRowResult(String requestId, String clientName, String outcome, String message, Long guideId, String folio,
                                   int pieces, String warning) {}
 
+    /** Manifiesto en preparación donde quedaron las guías provisionales de la importación. */
+    public record ManifestTarget(Long id, String number, String route, int provisionalGuides) {}
+
     public record CommitResult(Long batchId, int created, int skipped, int excluded, int rejected, Integer declaredPackages,
-                               int committedPieces, int excludedPieces, List<CommitRowResult> rows) {}
+                               int committedPieces, int excludedPieces, List<CommitRowResult> rows,
+                               /** Con «confirmar»: las guías quedan PROVISIONALES (sin folio) en estos manifiestos hasta cerrarlos. */
+                               List<ManifestTarget> manifests) {}
+
+    public record DiscardResult(Long batchId, int discarded) {}
 
     /** Bloque del reporte: un cliente con un pedido y sus bultos. */
     private static final class Block {
@@ -147,9 +165,11 @@ public class GuideImportService {
         final StringBuilder address = new StringBuilder();
         final String load;
         final String route;
+        final int row;
         final List<String[]> packages = new ArrayList<>(); // {lpn, tipo}
 
-        Block(String name, String order, String address, String load, String route) {
+        Block(int row, String name, String order, String address, String load, String route) {
+            this.row = row;
             this.name = name;
             this.order = order;
             this.address.append(address);
@@ -174,20 +194,38 @@ public class GuideImportService {
             throw ApiException.badRequest("NO_PACKAGES", "El archivo no tiene bultos (columna «LPN») para generar guías.");
         }
 
-        // Agrupa por cliente (mismo nombre normalizado): una guía por cliente con todos sus pedidos y bultos.
+        // Agrupa por cliente Y dirección de entrega: una guía por sucursal con todos sus pedidos y bultos.
+        // (Misma razón social con otra dirección = otra sucursal = otra guía.)
+        Map<String, Map<String, List<Block>>> byName = new LinkedHashMap<>();
+        for (Block b : parsed.blocks) {
+            byName.computeIfAbsent(key(b.name), k -> new LinkedHashMap<>())
+                    .computeIfAbsent(AddressKeys.of(b.address.toString()), k -> new ArrayList<>()).add(b);
+        }
+        byName.values().forEach(GuideImportService::placeWithoutAddress);
         Map<String, List<Block>> byClient = new LinkedHashMap<>();
-        for (Block b : parsed.blocks) byClient.computeIfAbsent(key(b.name), k -> new ArrayList<>()).add(b);
-
-        List<Recipient> catalog = recipients.findBySenderIdAndActiveTrue(sender.getId());
-        Map<String, Recipient> exact = new HashMap<>();
-        Map<String, Recipient> words = new HashMap<>();
-        for (Recipient r : catalog) {
-            exact.putIfAbsent(key(r.fullName()), r);
-            words.putIfAbsent(wordsKey(r.fullName()), r);
+        Map<String, int[]> branchOf = new HashMap<>(); // clave del grupo → {número de sucursal, total}
+        for (Map.Entry<String, Map<String, List<Block>>> n : byName.entrySet()) {
+            int i = 0, total = n.getValue().size();
+            for (Map.Entry<String, List<Block>> br : n.getValue().entrySet()) {
+                i++;
+                // La clave SIEMPRE incluye la dirección: dos sucursales nunca comparten identificador, aunque lleguen
+                // en archivos distintos de la misma carga.
+                String groupKey = n.getKey() + "|" + br.getKey();
+                byClient.put(groupKey, br.getValue());
+                branchOf.put(groupKey, new int[] {i, total});
+            }
         }
 
-        SalterPrincipal p = CurrentUser.get();
+        List<Recipient> catalog = recipients.findBySenderIdAndActiveTrue(sender.getId());
+        Map<String, List<Recipient>> exact = new HashMap<>();
+        Map<String, List<Recipient>> words = new HashMap<>();
+        for (Recipient r : catalog) {
+            exact.computeIfAbsent(key(r.fullName()), k -> new ArrayList<>()).add(r);
+            words.computeIfAbsent(wordsKey(r.fullName()), k -> new ArrayList<>()).add(r);
+        }
+
         String fileKey = parsed.load != null ? parsed.load : sha(data);
+        java.util.Set<Long> usedRecipients = new java.util.HashSet<>();
         List<ImportGroup> groups = new ArrayList<>();
         Map<String, Integer> destinations = new HashMap<>();
         for (Map.Entry<String, List<Block>> e : byClient.entrySet()) {
@@ -208,20 +246,52 @@ public class GuideImportService {
             int count = blocks.stream().mapToInt(b -> b.packages.size()).sum();
             String addressText = first.address.toString().replaceAll("\\s+", " ").trim();
 
-            Recipient match = exact.get(e.getKey());
+            int[] br = branchOf.get(e.getKey());
+            boolean multiBranch = br[1] > 1;
+            AddressDto parsedAddress = parseAddress(addressText);
+            List<Recipient> sameName = new ArrayList<>();
+            Recipient match = pickBranch(exact.getOrDefault(key(first.name), List.of()), parsedAddress, multiBranch, sameName);
             String how = match != null ? "EXACT" : null;
             if (match == null) {
-                match = words.get(wordsKey(first.name));
+                match = pickBranch(words.getOrDefault(wordsKey(first.name), List.of()), parsedAddress, multiBranch, sameName);
                 if (match != null) how = "WORDS";
             }
-            AddressDto parsedAddress = parseAddress(addressText);
-            if (match == null) {
+            if (match == null && sameName.isEmpty()) {
                 // Mismo cliente con el nombre escrito distinto (ej. "JIMENEZ AMAYA MARGARITOREFACCIONARIA JIMENEZ"):
                 // comparte 2+ palabras del nombre Y el mismo C.P. con UN solo cliente del catálogo.
                 match = probable(first.name, parsedAddress.zip(), catalog);
                 if (match != null) how = "PROBABLE";
             }
-            List<RecipientDto> suggestions = match != null ? List.of() : suggest(first.name, catalog);
+            List<String> warnings = new ArrayList<>();
+            // Dos sucursales del archivo no pueden ser el mismo registro del catálogo.
+            if (match != null && !usedRecipients.add(match.getId()) && multiBranch) {
+                sameName.add(match);
+                match = null;
+                how = null;
+            }
+            if (addressText.isEmpty()) {
+                warnings.add(multiBranch ? "Sin dirección en el archivo y el cliente tiene varias sucursales: indica a cuál corresponde."
+                        : "El archivo no trae dirección para este cliente.");
+            }
+            if (multiBranch) {
+                for (Map.Entry<String, List<Block>> o : byClient.entrySet()) {
+                    if (o.getKey().equals(e.getKey()) || !key(o.getValue().get(0).name).equals(key(first.name))) continue;
+                    String other = o.getValue().get(0).address.toString().replaceAll("\\s+", " ").trim();
+                    if (AddressKeys.ambiguous(addressText, other)) {
+                        warnings.add("Dirección muy parecida a la de otra sucursal del archivo (" + Text.truncate(other, 90)
+                                + "). Se dejaron separadas: verifica si es la misma.");
+                    }
+                }
+            }
+            if (match != null && match.getAddress() != null
+                    && AddressKeys.differentStreet(parsedAddress.street(), match.getAddress().getStreet())) {
+                warnings.add("La calle del archivo no coincide con la del catálogo (" + match.getAddress().getStreet()
+                        + "). La guía usará la del catálogo; si es otra sucursal elige «Cliente nuevo».");
+            }
+            // Sucursal sin dirección coincidente en el catálogo: se ofrecen las del mismo nombre (o se da de alta como nueva).
+            List<RecipientDto> suggestions = match != null ? List.of()
+                    : !sameName.isEmpty() ? sameName.stream().distinct().limit(5).map(RecipientDto::of).toList()
+                    : suggest(first.name, catalog);
             String route = first.route != null ? first.route : parsed.route;
             // Cliente nuevo: subruta que tienen TODOS los clientes del catálogo del mismo municipio y ruta (ej. Jiutepec, 74 → CVA-04).
             String suggestedSubRoute = match != null ? null : subRouteByCity(parsedAddress.city(), route, catalog);
@@ -232,13 +302,17 @@ public class GuideImportService {
             }
 
             UUID requestId = UUID.nameUUIDFromBytes((sender.getId() + "|" + fileKey + "|" + e.getKey()).getBytes(StandardCharsets.UTF_8));
-            Optional<Guide> existing = guides.findByCreatedByIdAndClientRequestId(p.userId(), requestId);
+            Optional<Guide> existing = findGenerated(requestId);
+            if (existing.isEmpty() && !multiBranch) {
+                // Archivos importados antes de incluir la dirección en el identificador.
+                existing = findGenerated(UUID.nameUUIDFromBytes((sender.getId() + "|" + fileKey + "|" + key(first.name)).getBytes(StandardCharsets.UTF_8)));
+            }
             // Duplicados: los mismos pedidos ya están en otra guía vigente del remitente (de cualquier usuario o archivo).
             List<String> dupOrders = List.of();
-            if (existing.isEmpty()) {
+            if (existing.isEmpty() || !existing.get().getCreatedBy().getId().equals(CurrentUser.get().userId())) {
                 List<Guide> dups = guideService.findDuplicateOrders(sender.getId(), orders, null);
                 if (!dups.isEmpty()) {
-                    existing = Optional.of(dups.get(0));
+                    if (existing.isEmpty()) existing = Optional.of(dups.get(0));
                     dupOrders = orders.stream().filter(o -> dups.stream().anyMatch(d -> GuideService.orderNumbers(d.getOrderReference()).contains(o))).toList();
                 }
             }
@@ -249,14 +323,40 @@ public class GuideImportService {
                     types.entrySet().stream().map(t -> new TypeCount(t.getKey(), t.getValue())).toList(), lpns, route, notes,
                     how, match == null ? null : RecipientDto.of(match), suggestions,
                     existing.map(Guide::getId).orElse(null), existing.map(Guide::displayReference).orElse(null), dupOrders, lines,
-                    suggestedSubRoute));
+                    suggestedSubRoute, multiBranch ? br[0] : null, br[1], warnings));
         }
-        groups.sort(Comparator.comparing(ImportGroup::clientName, String.CASE_INSENSITIVE_ORDER));
+        groups.sort(Comparator.comparing(ImportGroup::clientName, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(g -> g.branch() == null ? 0 : g.branch()));
         String defaultDestination = destinations.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse(null);
         int total = groups.stream().mapToInt(ImportGroup::packages).sum();
         return new ImportPreview(file.getOriginalFilename(), sender.getId(), sender.getName(), parsed.load, parsed.route,
                 parsed.declared, total, defaultDestination, groups, fileKey,
-                sender.getDefaultShippingRoute() == null ? null : sender.getDefaultShippingRoute().getId());
+                sender.getDefaultShippingRoute() == null ? null : sender.getDefaultShippingRoute().getId(), parsed.ignored);
+    }
+
+    /** Guía vigente ya generada con ese renglón del archivo, por cualquier usuario (el identificador incluye al remitente). */
+    private Optional<Guide> findGenerated(UUID requestId) {
+        return guides.findFirstByClientRequestIdAndStatusNotOrderById(requestId, GuideStatus.CANCELADA);
+    }
+
+    /**
+     * Bloques del cliente que vienen sin dirección: van con la sucursal que tiene el mismo pedido, o con la única
+     * sucursal del cliente. Si tiene varias y no se sabe cuál, quedan aparte para que lo decida el usuario.
+     */
+    private static void placeWithoutAddress(Map<String, List<Block>> branches) {
+        List<Block> loose = branches.get("");
+        if (loose == null || branches.size() == 1) return;
+        List<Map.Entry<String, List<Block>>> addressed = branches.entrySet().stream().filter(x -> !x.getKey().isEmpty()).toList();
+        for (Block b : List.copyOf(loose)) {
+            List<Block> target = addressed.size() == 1 ? addressed.get(0).getValue()
+                    : addressed.stream().map(Map.Entry::getValue)
+                            .filter(l -> !b.order.isBlank() && l.stream().anyMatch(x -> x.order.equals(b.order))).findFirst().orElse(null);
+            if (target != null) {
+                target.add(b);
+                loose.remove(b);
+            }
+        }
+        if (loose.isEmpty()) branches.remove("");
     }
 
     /**
@@ -268,17 +368,7 @@ public class GuideImportService {
         SalterPrincipal p = CurrentUser.get();
         Sender sender = senders.requireAccessible(req.senderId());
         Long senderId = sender.getId();
-        Long batchId = tx.execute(st -> batches.findBySenderIdAndFileKey(senderId, req.fileKey()).map(GuideImportBatch::getId).orElseGet(() -> {
-            GuideImportBatch b = new GuideImportBatch();
-            b.setSenderId(senderId);
-            b.setFileKey(req.fileKey());
-            b.setFileName(Text.truncate(Text.trimToNull(req.fileName()), 200));
-            b.setLoadCode(Text.truncate(Text.trimToNull(req.load()), 60));
-            b.setDeclaredPackages(req.declaredPackages());
-            b.setCreatedBy(p.userId());
-            return batches.saveAndFlush(b).getId();
-        }));
-        boolean canCatalog = p.has(mx.salter.api.security.Permission.RECIPIENTS_MANAGE);
+        Long batchId = tx.execute(st -> batchFor(senderId, req.fileKey(), req.fileName(), req.load(), req.declaredPackages()).getId());
         List<CommitRowResult> rows = new ArrayList<>();
         int created = 0, skipped = 0, excluded = 0, rejected = 0, pieces = 0, excludedPieces = 0;
         for (CommitGroup grp : req.groups()) {
@@ -289,7 +379,7 @@ public class GuideImportService {
                 rows.add(new CommitRowResult(grp.requestId(), grp.clientName(), "EXCLUDED", "No seleccionada.", null, null, groupPieces, null));
                 continue;
             }
-            CommitRowResult r = commitOne(req, grp, senderId, batchId, canCatalog, groupPieces);
+            CommitRowResult r = commitOne(req, grp, senderId, batchId, groupPieces);
             rows.add(r);
             switch (r.outcome()) {
                 case "CREATED" -> { created++; pieces += r.pieces(); }
@@ -299,11 +389,63 @@ public class GuideImportService {
         }
         int fc = created, fs = skipped, fr = rejected;
         tx.executeWithoutResult(st -> audit.record("GUIDES_IMPORTED", "IMPORT_BATCH", batchId,
-                Map.of("created", fc, "skipped", fs, "rejected", fr, "fileKey", req.fileKey())));
-        return new CommitResult(batchId, created, skipped, excluded, rejected, req.declaredPackages(), pieces, excludedPieces, rows);
+                Map.of("created", fc, "skipped", fs, "rejected", fr, "fileKey", req.fileKey(), "provisional", req.confirm())));
+        List<ManifestTarget> targets = tx.execute(st -> manifestsOf(batchId));
+        return new CommitResult(batchId, created, skipped, excluded, rejected, req.declaredPackages(), pieces, excludedPieces, rows, targets);
     }
 
-    private CommitRowResult commitOne(CommitRequest req, CommitGroup grp, Long senderId, Long batchId, boolean canCatalog, int groupPieces) {
+    /** Lote del archivo (uno por remitente y archivo/carga); se crea la primera vez. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public GuideImportBatch batchFor(Long senderId, String fileKey, String fileName, String load, Integer declaredPackages) {
+        return batches.findBySenderIdAndFileKey(senderId, fileKey).orElseGet(() -> {
+            GuideImportBatch b = new GuideImportBatch();
+            b.setSenderId(senderId);
+            b.setFileKey(fileKey);
+            b.setFileName(Text.truncate(Text.trimToNull(fileName), 200));
+            b.setLoadCode(Text.truncate(Text.trimToNull(load), 60));
+            b.setDeclaredPackages(declaredPackages);
+            b.setCreatedBy(CurrentUser.get().userId());
+            return batches.saveAndFlush(b);
+        });
+    }
+
+    private List<ManifestTarget> manifestsOf(Long batchId) {
+        Map<Long, ManifestTarget> out = new LinkedHashMap<>();
+        for (Guide g : guides.findByImportBatchIdAndStatusOrderById(batchId, GuideStatus.BORRADOR)) {
+            manifestGuides.findByGuideIdAndActiveTrue(g.getId()).ifPresent(mg -> {
+                var m = mg.getManifest();
+                ManifestTarget prev = out.get(m.getId());
+                out.put(m.getId(), new ManifestTarget(m.getId(), m.getNumber(),
+                        m.getShippingRoute() == null ? null : m.getShippingRoute().label(), prev == null ? 1 : prev.provisionalGuides() + 1));
+            });
+        }
+        return new ArrayList<>(out.values());
+    }
+
+    /**
+     * Cancela la importación: las guías PROVISIONALES del lote (sin folio) salen de su manifiesto y se cancelan. Como no
+     * tomaron folio, el consecutivo no se pierde. Las que ya tienen folio (manifiesto cerrado) no se tocan.
+     */
+    @Transactional
+    public DiscardResult discard(Long batchId) {
+        SalterPrincipal p = CurrentUser.get();
+        GuideImportBatch b = batches.findById(batchId).orElseThrow(() -> ApiException.notFound("Importación"));
+        senders.requireAccessible(b.getSenderId());
+        int n = 0;
+        for (Guide g : guides.findByImportBatchIdAndStatusOrderById(batchId, GuideStatus.BORRADOR)) {
+            if (!g.getCreatedBy().getId().equals(p.userId()) && !p.has(mx.salter.api.security.Permission.GUIDES_VIEW_ALL)) continue;
+            Guide locked = guides.lockById(g.getId()).orElseThrow();
+            var mg = manifestGuides.findByGuideIdAndActiveTrue(locked.getId());
+            if (mg.isPresent() && mg.get().getManifest().getStatus() != mx.salter.api.manifest.Manifest.Status.BORRADOR) continue;
+            guideService.discardProvisional(locked, "Se canceló la importación del archivo " + (b.getLoadCode() != null ? b.getLoadCode() : b.getFileName()) + ".");
+            n++;
+        }
+        if (n == 0) throw ApiException.business("NOTHING_TO_DISCARD", "La importación no tiene guías provisionales que cancelar.");
+        audit.record("GUIDES_IMPORT_DISCARDED", "IMPORT_BATCH", batchId, Map.of("discarded", n));
+        return new DiscardResult(batchId, n);
+    }
+
+    private CommitRowResult commitOne(CommitRequest req, CommitGroup grp, Long senderId, Long batchId, int groupPieces) {
         UUID requestId;
         try {
             requestId = UUID.fromString(grp.requestId());
@@ -321,42 +463,19 @@ public class GuideImportService {
             return new CommitRowResult(grp.requestId(), grp.clientName(), "SKIPPED_EXISTING", "Ya se había generado con este archivo.",
                     g.getId(), g.getFolio(), g.pieces(), null);
         }
+        boolean[] noRoute = {false};
         try {
             GuideDtos.GuideDto dto = tx.execute(st -> {
-                Long recipientId = grp.recipientId();
-                GuideDtos.NewRecipientInput oneTime = null;
-                if (recipientId == null) {
-                    if (canCatalog) {
-                        recipientId = createOrMatchRecipient(senderId, grp);
-                    } else {
-                        oneTime = new GuideDtos.NewRecipientInput(Text.truncate(grp.clientName().trim(), 120), null, null, null,
-                                grp.address(), false, true);
-                    }
-                }
-                List<GuideDtos.ItemInput> items = grp.items().stream()
-                        .map(i -> new GuideDtos.ItemInput(null, Text.truncate(i.type().trim(), 60), java.math.BigDecimal.valueOf(i.quantity()), "PIEZA", null))
-                        .toList();
-                GuideDtos.GuideRequest gr = new GuideDtos.GuideRequest(requestId, senderId, null, recipientId, oneTime, null,
-                        Text.truncate(Text.trimToNull(grp.orders()), 80), null,
-                        new GuideDtos.ShippingInput(null, Text.trimToNull(grp.destinationCode()), null, null, null),
-                        items, Text.truncate(Text.trimToNull(grp.notes()), 1000), req.confirm(), null, grp.allowDuplicateOrder(),
-                        grp.subRoute(), grp.shippingRouteId(), grp.routeChangeReason());
-                GuideDtos.CreateResult cr = guideService.create(gr);
-                if (cr.created()) {
-                    guides.findById(cr.guide().id()).ifPresent(g -> g.setImportBatchId(batchId));
-                    if (grp.packages() != null) {
-                        for (CommitPackage pk : grp.packages()) {
-                            String type = Text.trimToNull(pk.type());
-                            packageRepo.save(new GuidePackage(cr.guide().id(), Text.trimToNull(pk.lpn()), type == null ? "Bulto" : type,
-                                    Text.trimToNull(pk.order())));
-                        }
-                    }
-                }
-                return cr.guide();
+                Guide g = createGuide(senderId, batchId, grp, null, true, false);
+                // «Confirmar» en la importación = guía PROVISIONAL en el manifiesto de su ruta: el folio se asigna al
+                // confirmarla desde el manifiesto (consecutivo continuo; si se cancela, no se pierde ningún número).
+                if (req.confirm() && guideService.makeProvisional(g, null).isEmpty()) noRoute[0] = true;
+                return guideService.toDto(g);
             });
             String warning = grp.packages() != null && !grp.packages().isEmpty() && dto.packageCount() != null
                     && grp.packages().size() != dto.packageCount()
                     ? "El archivo trae " + grp.packages().size() + " LPN y la guía " + dto.packageCount() + " piezas." : null;
+            if (noRoute[0]) warning = Text.join(warning, "Sin ruta de embarque: quedó como borrador fuera de manifiesto.");
             return new CommitRowResult(grp.requestId(), grp.clientName(), "CREATED", null, dto.id(), dto.folio(),
                     dto.packageCount() == null ? 0 : dto.packageCount(), warning);
         } catch (ApiException e) {
@@ -378,23 +497,66 @@ public class GuideImportService {
     }
 
     /**
+     * Crea la guía (borrador, sin folio) de un renglón revisado, con todas las reglas de {@link GuideService#create}: da de
+     * alta al cliente si es nuevo, conserva los LPN y la liga al lote del archivo ({@code fromFile}).
+     * {@code routeAuthorized}: el cambio de ruta ya se autorizó y registró al elegirla en la preparación.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public Guide createGuide(Long senderId, Long batchId, CommitGroup grp, String serviceType, boolean fromFile, boolean routeAuthorized) {
+        UUID requestId = UUID.fromString(grp.requestId());
+        Long recipientId = grp.recipientId();
+        GuideDtos.NewRecipientInput oneTime = null;
+        if (recipientId == null) {
+            if (CurrentUser.get().has(mx.salter.api.security.Permission.RECIPIENTS_MANAGE)) {
+                recipientId = createOrMatchRecipient(senderId, grp.clientName(), grp.address(), grp.route(), grp.subRoute());
+            } else {
+                oneTime = new GuideDtos.NewRecipientInput(Text.truncate(grp.clientName().trim(), 120), null, null, null,
+                        grp.address(), false, true);
+            }
+        }
+        List<GuideDtos.ItemInput> items = grp.items().stream()
+                .map(i -> new GuideDtos.ItemInput(null, Text.truncate(i.type().trim(), 60), java.math.BigDecimal.valueOf(i.quantity()), "PIEZA", null))
+                .toList();
+        GuideDtos.GuideRequest gr = new GuideDtos.GuideRequest(requestId, senderId, null, recipientId, oneTime, null,
+                Text.truncate(Text.trimToNull(grp.orders()), 500), null,
+                // El reporte de carga no trae peso ni medidas: el documento imprime NO APLICA.
+                new GuideDtos.ShippingInput(null, Text.trimToNull(grp.destinationCode()), null, serviceType, null, true, true),
+                items, Text.truncate(Text.trimToNull(grp.notes()), 1000), false, null, grp.allowDuplicateOrder(),
+                grp.subRoute(), grp.shippingRouteId(), grp.routeChangeReason(), null);
+        GuideDtos.CreateResult cr = guideService.create(gr, routeAuthorized);
+        Guide g = guides.findById(cr.guide().id()).orElseThrow();
+        if (cr.created()) {
+            if (fromFile) g.setImportBatchId(batchId);
+            if (grp.packages() != null) {
+                for (CommitPackage pk : grp.packages()) {
+                    String type = Text.trimToNull(pk.type());
+                    packageRepo.save(new GuidePackage(g.getId(), Text.trimToNull(pk.lpn()), type == null ? "Bulto" : type,
+                            Text.trimToNull(pk.order())));
+                }
+            }
+        }
+        return g;
+    }
+
+    /**
      * Alta del cliente en el catálogo con la dirección del archivo; si ya existe exactamente, se usa el existente.
      * Los duplicados se revisan ANTES de crear para no marcar la transacción del renglón como fallida.
      */
-    private Long createOrMatchRecipient(Long senderId, CommitGroup grp) {
-        String name = Text.truncate(grp.clientName().trim(), 120);
-        AddressDto a = grp.address();
+    public Long createOrMatchRecipient(Long senderId, String clientName, AddressDto a, String route, String subRoute) {
+        String name = Text.truncate(clientName.trim(), 120);
         var check = recipientService.checkDuplicates(new mx.salter.api.recipient.RecipientDtos.DuplicateCheckRequest(senderId, name, null, null,
                 a == null ? null : a.street(), a == null ? null : a.zip(), null));
         if (check.exactDuplicate()) {
-            for (var m : check.matches()) if (m.recipientId() != null) return m.recipientId();
+            for (var m : check.matches()) {
+                if (m.recipientId() != null && m.level() == mx.salter.api.recipient.DuplicateDetector.Level.EXACT) return m.recipientId();
+            }
         }
         return recipientService.create(new mx.salter.api.recipient.RecipientDtos.RecipientRequest(senderId, name, null, null, null, a, null, null,
-                Text.truncate(Text.trimToNull(grp.route()), 20), Text.truncate(Text.trimToNull(grp.subRoute()), 20), true, null,
+                Text.truncate(Text.trimToNull(route), 20), Text.truncate(Text.trimToNull(subRoute), 20), true, null,
                 null, null, null)).id();
     }
 
-    private record Parsed(List<Block> blocks, String load, String route, Integer declared) {}
+    private record Parsed(List<Block> blocks, String load, String route, Integer declared, List<IgnoredRow> ignored) {}
 
     private static Parsed parse(byte[] data) {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(data))) {
@@ -406,10 +568,12 @@ public class GuideImportService {
                         "No se reconoce el formato: el archivo debe tener las columnas «Nombre de cliente», «Pedido» y «LPN».");
             }
             List<Block> blocks = new ArrayList<>();
+            List<IgnoredRow> ignored = new ArrayList<>();
             Block current = null;
             String load = null;
             String route = null;
             Integer declared = null;
+            boolean footer = false;
             int rows = 0;
             for (Row row : sheet) {
                 if (++rows > MAX_ROWS) throw ApiException.badRequest("TOO_MANY_ROWS", "El archivo tiene demasiadas filas.");
@@ -421,15 +585,35 @@ public class GuideImportService {
                 String rowLoad = cell(row, cols.get("load"), fmt);
                 String rowRoute = cell(row, cols.get("route"), fmt);
                 if (Text.normalize(name).equals("nombre de cliente")) continue; // encabezado repetido en cada página
-                Matcher total = TOTAL.matcher(Text.normalize(String.join(" ", name, order, address, lpn)));
+                String joined = Text.normalize(String.join(" ", name, order, address, lpn, type, rowLoad, rowRoute));
+                Matcher total = TOTAL.matcher(joined);
                 if (total.find()) {
                     declared = Integer.parseInt(total.group(1));
+                    // "Total de bultos" cierra el reporte: lo que sigue (firma de recibido del chofer, sello, fecha) no son clientes.
+                    footer = true;
                     continue;
                 }
+                String shown = Text.truncate(Text.join(name, order, address, lpn, type), 120);
+                // Renglón de firma / recibido: por ESTRUCTURA no trae pedido, LPN ni domicilio; la palabra sólo lo confirma
+                // (un cliente que se llame «Refaccionaria El Chofer» con su pedido sí es cliente).
+                if (order.isEmpty() && !looksLikeLpn(lpn) && !address.contains(",") && isSignatureRow(joined)) {
+                    ignored.add(new IgnoredRow(row.getRowNum() + 1, shown, "Firma o leyenda de recibido"));
+                    footer = true;
+                    current = null;
+                    continue;
+                }
+                // Después del pie sólo cuenta un renglón con LPN real (otra página del reporte); el resto se ignora.
+                if (footer && !looksLikeLpn(lpn)) {
+                    if (!name.isEmpty()) ignored.add(new IgnoredRow(row.getRowNum() + 1, shown, "Está después del cierre del reporte"));
+                    continue;
+                }
+                if (footer) footer = false;
+                // Números de página que caen en la columna del nombre ("22", "106").
+                if (name.matches("\\d{1,4}")) name = "";
                 if (!rowLoad.isEmpty() && load == null) load = rowLoad;
                 if (!rowRoute.isEmpty() && route == null) route = rowRoute;
                 if (!name.isEmpty()) {
-                    current = new Block(name, order, address, rowLoad.isEmpty() ? null : rowLoad, rowRoute.isEmpty() ? null : rowRoute);
+                    current = new Block(row.getRowNum() + 1, name, order, address, rowLoad.isEmpty() ? null : rowLoad, rowRoute.isEmpty() ? null : rowRoute);
                     blocks.add(current);
                     if (!lpn.isEmpty() || !type.isEmpty()) current.packages.add(new String[] {lpn.isEmpty() ? null : lpn, type});
                 } else if (current != null && (!lpn.isEmpty() || !type.isEmpty())) {
@@ -438,12 +622,45 @@ public class GuideImportService {
                     current.address.append(' ').append(address); // dirección partida en dos filas
                 }
             }
-            blocks.removeIf(b -> b.packages.isEmpty());
-            return new Parsed(blocks, load, route, declared);
+            // Un cliente se reconoce por su RELACIÓN con los demás datos: pedido, domicilio o LPN. Un nombre suelto (el
+            // chofer con una marca en «Tipo») no tiene ninguno de los que sí traen los demás clientes del archivo.
+            boolean fileHasLpn = blocks.stream().anyMatch(GuideImportService::hasLpn);
+            boolean fileHasOrders = blocks.stream().anyMatch(b -> !b.order.isBlank());
+            blocks.removeIf(b -> {
+                boolean noPackages = b.packages.isEmpty();
+                boolean loose = b.order.isBlank() && !hasLpn(b) && (fileHasLpn || (fileHasOrders && b.address.toString().isBlank()));
+                if (noPackages || loose) {
+                    ignored.add(new IgnoredRow(b.row, Text.truncate(Text.join(b.name, b.order, b.address.toString()), 120),
+                            noPackages ? "Sin bultos" : "Nombre sin pedido ni LPN (firma o nota)"));
+                    return true;
+                }
+                return false;
+            });
+            ignored.sort(Comparator.comparingInt(IgnoredRow::row));
+            return new Parsed(blocks, load, route, declared, ignored);
         } catch (IOException | RuntimeException e) {
             if (e instanceof ApiException ae) throw ae;
             throw ApiException.badRequest("INVALID_FILE", "No se pudo leer el archivo. Usa el Excel del reporte de carga (.xlsx o .xls).");
         }
+    }
+
+    private static boolean hasLpn(Block b) {
+        return b.packages.stream().anyMatch(pk -> looksLikeLpn(pk[0]));
+    }
+
+    /** Palabras del renglón donde el chofer firma de recibido (texto ya normalizado: minúsculas y sin acentos). */
+    private static final Pattern SIGNATURE = Pattern.compile(
+            "\\b(firma|firmas|firmo|recibi|recibido|recibio|recibe|chofer|operador|conductor|transportista|sello)\\b");
+
+    /** LPN real ("OBLPN00_3088126", "LPN-4"): con algún dígito, sin espacios y no sólo un número corto (conteos del pie). */
+    static boolean looksLikeLpn(String v) {
+        if (v == null) return false;
+        String t = v.trim();
+        return t.length() >= 3 && !t.contains(" ") && t.matches(".*\\d.*") && !t.matches("\\d{1,4}") && !t.matches("[_\\-.]+");
+    }
+
+    static boolean isSignatureRow(String normalizedRow) {
+        return SIGNATURE.matcher(normalizedRow).find();
     }
 
     /** Busca la fila de encabezados en cualquier parte de la hoja (la primera página puede venir sin ella). */
@@ -497,6 +714,43 @@ public class GuideImportService {
 
     private static String cut(String v, int max) {
         return v == null ? null : Text.truncate(v, max);
+    }
+
+    /**
+     * Elige, entre los clientes del catálogo con ese nombre, la sucursal con la misma dirección (C.P. y calle).
+     * Si el archivo trae una sola dirección para el nombre y el catálogo un solo cliente, se usa ése (la dirección
+     * puede venir escrita distinto). Con varias sucursales y ninguna coincidente no se elige: se agregan a {@code sameName}.
+     */
+    static Recipient pickBranch(List<Recipient> candidates, AddressDto address, boolean multiBranch, List<Recipient> sameName) {
+        if (candidates.isEmpty()) return null;
+        String zip = address == null ? null : Text.trimToNull(address.zip());
+        String street = address == null ? "" : AddressKeys.of(address.street());
+        Recipient byStreet = null;
+        int byStreetCount = 0;
+        List<Recipient> byZip = new ArrayList<>();
+        for (Recipient r : candidates) {
+            if (r.getAddress() == null) continue;
+            boolean sameZip = zip != null && zip.equals(Text.trimToNull(r.getAddress().getZip()));
+            String rs = AddressKeys.of(r.getAddress().getStreet());
+            boolean sameStreet = !street.isEmpty() && !rs.isEmpty() && ((street + " ").startsWith(rs + " ") || (rs + " ").startsWith(street + " "));
+            if (sameStreet && (sameZip || zip == null || r.getAddress().getZip() == null)) {
+                byStreet = r;
+                byStreetCount++;
+            }
+            // Mismo C.P. pero otra calle u otro número = otra sucursal.
+            if (sameZip && !AddressKeys.differentStreet(street, rs)) byZip.add(r);
+        }
+        if (byStreetCount == 1) return byStreet;
+        if (byZip.size() == 1 && (multiBranch || candidates.size() > 1)) return byZip.get(0);
+        if (!multiBranch && candidates.size() == 1) {
+            // Un solo registro con ese nombre: es él, salvo que su domicilio sea claramente otro (otro C.P. u otra calle).
+            var ca = candidates.get(0).getAddress();
+            String cz = ca == null ? null : Text.trimToNull(ca.getZip());
+            boolean otherZip = zip != null && cz != null && !zip.equals(cz);
+            if (!otherZip && (ca == null || !AddressKeys.differentStreet(street, ca.getStreet()))) return candidates.get(0);
+        }
+        sameName.addAll(candidates);
+        return null;
     }
 
     private static String key(String name) {

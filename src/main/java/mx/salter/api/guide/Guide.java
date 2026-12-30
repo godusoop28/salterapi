@@ -99,6 +99,8 @@ public class Guide extends Timestamped {
 
     /** Referencia CD (documento de origen). NO es la subruta. */
     @Column(name = "cd_reference") private String cdReference;
+    /** Local o centro donde está físicamente la guía (traslados y recepción). */
+    @Column(name = "current_location") private String currentLocation;
     @Column(name = "order_reference") private String orderReference;
     /** Subruta del cliente al momento de elaborar la guía (ej. CVA-01): copia histórica. */
     @Column(name = "sub_route") private String subRoute;

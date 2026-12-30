@@ -44,6 +44,7 @@ public class AuthService {
     @Transactional(noRollbackFor = ApiException.class)
     public LoginResponse login(String email, String password) {
         Instant now = clock.instant();
+        users.lockForLogin(email.trim());
         User u = users.findByEmailForLogin(email.trim()).orElse(null);
         if (u == null) {
             encoder.matches(password, dummyHash);

@@ -29,6 +29,9 @@ public interface AssignmentRepository extends JpaRepository<CourierAssignment, L
 
     boolean existsByGuideIdAndCourierIdAndActiveTrue(Long guideId, Long courierId);
 
+    @Query("select count(a) > 0 from CourierAssignment a where a.courier.id = :courierId and a.active = true and a.guide.recipient.id = :recipientId")
+    boolean deliversTo(@Param("courierId") Long courierId, @Param("recipientId") Long recipientId);
+
     boolean existsByGuideIdAndCourierId(Long guideId, Long courierId);
 
     @EntityGraph(attributePaths = "guide")

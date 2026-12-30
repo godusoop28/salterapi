@@ -49,7 +49,7 @@ public class GuideImportSummaryService {
     public record SummaryRow(
             @Size(max = 40) String clientCode,
             @Size(max = 120) String clientName,
-            @Size(max = 200) String orders,
+            @Size(max = 500) String orders,
             @Size(max = 120) String city,
             @Size(max = 120) String state,
             @Size(max = 20) String route,
