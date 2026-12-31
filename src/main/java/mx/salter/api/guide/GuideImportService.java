@@ -99,7 +99,15 @@ public class GuideImportService {
                               List<String> warnings) {}
 
     /** Renglón del archivo que NO se tomó como cliente (firma del chofer, cierre, etc.), para que el usuario lo verifique. */
-    public record IgnoredRow(int row, String text, String reason) {}
+    public record IgnoredRow(int row, String text, String reason,
+                             /** Bultos que venían en ese renglón y aún no tienen cliente. */
+                             List<String> lpns,
+                             /** Preparación corregida sin tener el archivo: hay que volver a subirlo para reasignar los {@code lpns}. */
+                             boolean reupload) {
+        public IgnoredRow(int row, String text, String reason) {
+            this(row, text, reason, List.of(), false);
+        }
+    }
 
     public record ImportPreview(String fileName, Long senderId, String senderName, String load, String route,
                                 Integer declaredPackages, int totalPackages, String defaultDestination, List<ImportGroup> groups,
@@ -162,7 +170,7 @@ public class GuideImportService {
 
     /** Bloque del reporte: un cliente con un pedido y sus bultos. */
     private static final class Block {
-        final String name;
+        String name;
         final String order;
         final StringBuilder address = new StringBuilder();
         final String load;
@@ -265,6 +273,10 @@ public class GuideImportService {
                 if (match != null) how = "PROBABLE";
             }
             List<String> warnings = new ArrayList<>();
+            if (parsed.atm && blocks.stream().noneMatch(b -> ReportRows.isOrder(b.order, true))) {
+                warnings.add(orders.isEmpty() ? "El archivo no trae número de pedido para este cliente: verifícalo."
+                        : "«" + Text.truncate(String.join(", ", orders), 60) + "» no parece un número de pedido de este reporte: verifícalo.");
+            }
             // Dos sucursales del archivo no pueden ser el mismo registro del catálogo.
             if (match != null && !usedRecipients.add(match.getId()) && multiBranch) {
                 sameName.add(match);
@@ -505,6 +517,9 @@ public class GuideImportService {
      */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
     public Guide createGuide(Long senderId, Long batchId, CommitGroup grp, String serviceType, boolean fromFile, boolean routeAuthorized) {
+        if (grp.recipientId() == null && ReportRows.isOperational(grp.clientName(), grp.orders())) {
+            throw ApiException.business("NOT_A_CLIENT", "Es un rótulo del reporte (firma, chofer o totales), no un cliente.");
+        }
         UUID requestId = UUID.fromString(grp.requestId());
         Long recipientId = grp.recipientId();
         GuideDtos.NewRecipientInput oneTime = null;
@@ -564,7 +579,167 @@ public class GuideImportService {
                 null, null, null)).id();
     }
 
-    private record Parsed(List<Block> blocks, String load, String route, Integer declared, List<IgnoredRow> ignored) {}
+    private record Parsed(List<Block> blocks, String load, String route, Integer declared, List<IgnoredRow> ignored, boolean atm) {}
+
+    /**
+     * Lee los renglones del reporte. Un renglón abre un cliente por su ESTRUCTURA (pedido válido, domicilio o LPN), no por
+     * traer texto en la columna del nombre: firmas, totales y encabezados se imprimen en cualquier página, y los LPN que
+     * siguen a ellos son del cliente anterior.
+     */
+    private static final class Reader {
+        final List<Block> blocks = new ArrayList<>();
+        final List<IgnoredRow> ignored = new ArrayList<>();
+        final boolean atm;
+        Block current;
+        String load;
+        String route;
+        Integer declared;
+        int pieces;
+        int sectionPieces;
+        /** Tras una firma o un total sólo cuentan los renglones con LPN o con la estructura completa de un cliente. */
+        boolean footer;
+        /** Renglón donde empezó {@code current} (el siguiente puede ser la segunda línea de su nombre). */
+        int openedAt = -2;
+        /** Posible segunda línea del nombre: {renglón, nombre, domicilio}; se decide con el renglón que sigue. */
+        String[] tail;
+
+        Reader(boolean atm) {
+            this.atm = atm;
+        }
+
+        void read(int n, String name, String order, String address, String lpn, String type, String rowLoad, String rowRoute) {
+            String joined = Text.normalize(String.join(" ", name, order, address, lpn, type, rowLoad, rowRoute));
+            if (joined.isEmpty() && !ReportRows.isLabel(name + order + address + lpn + type)) return;
+            if (ReportRows.isNameHeader(name) && (order.isEmpty() || ReportRows.isOrderHeader(order))) { // encabezado de otra página
+                settleTail(true);
+                return;
+            }
+            Matcher total = TOTAL.matcher(joined);
+            if (total.find()) {
+                settleTail(true);
+                total(Integer.parseInt(total.group(1)));
+                return;
+            }
+            boolean real = looksLikeLpn(lpn);
+            boolean domicile = address.contains(",");
+            if (name.matches("\\d{1,4}")) name = ""; // número de página en la columna del nombre ("22", "106")
+            String shown = Text.truncate(Text.join(name, order, address, lpn, type), 120);
+            if (isOperational(name, order, address, type, joined, real, domicile)) {
+                settleTail(false);
+                ignored.add(new IgnoredRow(n, shown, "Firma, rótulo o total del reporte"));
+                if (real) addPackage(n, shown, lpn, type); // la firma quedó impresa sobre un bulto del cliente anterior
+                else footer = true;
+                return;
+            }
+            boolean valid = ReportRows.isOrder(order, atm);
+            boolean typed = !type.isEmpty() && !ReportRows.isLabel(type);
+            if (footer && !real) {
+                boolean client = !name.isEmpty() && valid && (domicile || (!atm && typed));
+                if (!client) {
+                    if (name.isEmpty() && order.isEmpty() && domicile && missesZip(current) && endsWithZip(address)) {
+                        current.address.append(' ').append(address); // la firma partió el domicilio en dos páginas
+                    } else if (!name.isEmpty()) {
+                        ignored.add(new IgnoredRow(n, shown, "Está después del cierre del reporte"));
+                    }
+                    return;
+                }
+            }
+            footer = false;
+            if (!rowLoad.isEmpty() && load == null) load = rowLoad;
+            if (!rowRoute.isEmpty() && route == null) route = rowRoute;
+
+            if (atm && !name.isEmpty() && order.isEmpty()) {
+                boolean second = current != null && n == openedAt + 1;
+                if (second && (domicile ? missesZip(current) : real)) { // segunda línea del cliente anterior
+                    tail = new String[] {String.valueOf(n), name, address};
+                    settleTail(true);
+                    if (real || typed) addPackage(n, shown, lpn, type);
+                    return;
+                }
+                if (!domicile && (!real || current != null)) {
+                    settleTail(true);
+                    if (second && type.isEmpty()) tail = new String[] {String.valueOf(n), name, address};
+                    else ignored.add(new IgnoredRow(n, shown, real ? "Texto sin pedido ni domicilio: su bulto se sumó a " + current.name
+                            : "Texto sin pedido, domicilio ni LPN"));
+                    if (real) addPackage(n, shown, lpn, type);
+                    return;
+                }
+            }
+            settleTail(true);
+            if (atm && !name.isEmpty() && !order.isEmpty() && !valid && !real && !domicile) {
+                ignored.add(new IgnoredRow(n, shown, "Sin un pedido válido, domicilio ni LPN"));
+                return;
+            }
+            if (!name.isEmpty()) {
+                open(n, name, ReportRows.isLabel(order) ? "" : order, address, rowLoad, rowRoute);
+                if (!lpn.isEmpty() || !type.isEmpty()) addPackage(n, shown, lpn, type);
+            } else if (current != null && atm && real && valid && !order.equals(current.order)) {
+                // Otro pedido del mismo cliente, sin repetir su nombre.
+                open(n, current.name, order, domicile ? address : current.address.toString(), rowLoad, rowRoute);
+                addPackage(n, shown, lpn, type);
+            } else if (real || typed || (!atm && !lpn.isEmpty())) {
+                addPackage(n, shown, lpn, type);
+            } else if (current != null && !address.isEmpty()) {
+                current.address.append(' ').append(address); // dirección partida en dos filas
+            }
+        }
+
+        private boolean isOperational(String name, String order, String address, String type, String joined, boolean real, boolean domicile) {
+            boolean nameLabel = ReportRows.isLabel(name), orderLabel = ReportRows.isLabel(order);
+            if (name.isEmpty() && order.isEmpty()) {
+                return !real && !domicile && (ReportRows.isLabel(address) || ReportRows.isLabel(type) || isSignatureRow(joined));
+            }
+            // «Chofer | Embarcador», «____ | ____», «JUAN PEREZ | Embarcador».
+            if (orderLabel) return name.isEmpty() || nameLabel || !(real && domicile);
+            if (order.isEmpty()) return nameLabel ? !domicile : !real && !domicile && isSignatureRow(joined);
+            // «Total | 59»: el número no es un pedido si no hay domicilio ni bulto.
+            return nameLabel && !real && !domicile && (atm || type.isEmpty() || ReportRows.isLabel(type));
+        }
+
+        private void open(int n, String name, String order, String address, String rowLoad, String rowRoute) {
+            current = new Block(n, name, order, address, rowLoad.isEmpty() ? null : rowLoad, rowRoute.isEmpty() ? null : rowRoute);
+            blocks.add(current);
+            openedAt = n;
+        }
+
+        private void addPackage(int n, String shown, String lpn, String type) {
+            pieces++;
+            sectionPieces++;
+            if (current == null) {
+                ignored.add(new IgnoredRow(n, shown, "Bulto sin cliente: el archivo no dice a quién pertenece",
+                        lpn.isEmpty() ? List.of() : List.of(lpn), false));
+                return;
+            }
+            current.packages.add(new String[] {lpn.isEmpty() ? null : lpn, ReportRows.isLabel(type) ? "" : type});
+        }
+
+        /** Varias cargas en un archivo traen un total cada una: se suman, salvo que el total ya sea el acumulado. */
+        private void total(int value) {
+            if (declared == null || value == pieces) declared = value;
+            else if (sectionPieces > 0) declared += value;
+            sectionPieces = 0;
+            footer = true;
+        }
+
+        private void settleTail(boolean belongs) {
+            if (tail == null) return;
+            if (belongs) {
+                current.name = Text.join(current.name, tail[1]);
+                if (!tail[2].isEmpty()) current.address.append(' ').append(tail[2]);
+            } else {
+                ignored.add(new IgnoredRow(Integer.parseInt(tail[0]), Text.truncate(Text.join(tail[1], tail[2]), 120), "Nombre sin pedido ni LPN (firma o nota)"));
+            }
+            tail = null;
+        }
+
+        private static boolean endsWithZip(String address) {
+            return address.matches("(?s).*\\b\\d{5}\\s*$");
+        }
+
+        private static boolean missesZip(Block b) {
+            return b != null && !endsWithZip(b.address.toString());
+        }
+    }
 
     private static Parsed parse(byte[] data) {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(data))) {
@@ -575,61 +750,17 @@ public class GuideImportService {
                 throw ApiException.badRequest("UNKNOWN_FORMAT",
                         "No se reconoce el formato: el archivo debe tener las columnas «Nombre de cliente», «Pedido» y «LPN».");
             }
-            List<Block> blocks = new ArrayList<>();
-            List<IgnoredRow> ignored = new ArrayList<>();
-            Block current = null;
-            String load = null;
-            String route = null;
-            Integer declared = null;
-            boolean footer = false;
+            // Reporte de carga de Auto Todo: sólo él trae a la vez pedido, LPN, tipo de LPN y carga.
+            Reader rd = new Reader(cols.keySet().containsAll(List.of("order", "lpn", "type", "load")));
             int rows = 0;
             for (Row row : sheet) {
                 if (++rows > MAX_ROWS) throw ApiException.badRequest("TOO_MANY_ROWS", "El archivo tiene demasiadas filas.");
-                String name = cell(row, cols.get("name"), fmt);
-                String order = cell(row, cols.get("order"), fmt);
-                String address = cell(row, cols.get("address"), fmt);
-                String lpn = cell(row, cols.get("lpn"), fmt);
-                String type = cell(row, cols.get("type"), fmt);
-                String rowLoad = cell(row, cols.get("load"), fmt);
-                String rowRoute = cell(row, cols.get("route"), fmt);
-                if (Text.normalize(name).equals("nombre de cliente")) continue; // encabezado repetido en cada página
-                String joined = Text.normalize(String.join(" ", name, order, address, lpn, type, rowLoad, rowRoute));
-                Matcher total = TOTAL.matcher(joined);
-                if (total.find()) {
-                    declared = Integer.parseInt(total.group(1));
-                    // "Total de bultos" cierra el reporte: lo que sigue (firma de recibido del chofer, sello, fecha) no son clientes.
-                    footer = true;
-                    continue;
-                }
-                String shown = Text.truncate(Text.join(name, order, address, lpn, type), 120);
-                // Renglón de firma / recibido: por ESTRUCTURA no trae pedido, LPN ni domicilio; la palabra sólo lo confirma
-                // (un cliente que se llame «Refaccionaria El Chofer» con su pedido sí es cliente).
-                if (order.isEmpty() && !looksLikeLpn(lpn) && !address.contains(",") && isSignatureRow(joined)) {
-                    ignored.add(new IgnoredRow(row.getRowNum() + 1, shown, "Firma o leyenda de recibido"));
-                    footer = true;
-                    current = null;
-                    continue;
-                }
-                // Después del pie sólo cuenta un renglón con LPN real (otra página del reporte); el resto se ignora.
-                if (footer && !looksLikeLpn(lpn)) {
-                    if (!name.isEmpty()) ignored.add(new IgnoredRow(row.getRowNum() + 1, shown, "Está después del cierre del reporte"));
-                    continue;
-                }
-                if (footer) footer = false;
-                // Números de página que caen en la columna del nombre ("22", "106").
-                if (name.matches("\\d{1,4}")) name = "";
-                if (!rowLoad.isEmpty() && load == null) load = rowLoad;
-                if (!rowRoute.isEmpty() && route == null) route = rowRoute;
-                if (!name.isEmpty()) {
-                    current = new Block(row.getRowNum() + 1, name, order, address, rowLoad.isEmpty() ? null : rowLoad, rowRoute.isEmpty() ? null : rowRoute);
-                    blocks.add(current);
-                    if (!lpn.isEmpty() || !type.isEmpty()) current.packages.add(new String[] {lpn.isEmpty() ? null : lpn, type});
-                } else if (current != null && (!lpn.isEmpty() || !type.isEmpty())) {
-                    current.packages.add(new String[] {lpn.isEmpty() ? null : lpn, type});
-                } else if (current != null && !address.isEmpty()) {
-                    current.address.append(' ').append(address); // dirección partida en dos filas
-                }
+                rd.read(row.getRowNum() + 1, cell(row, cols.get("name"), fmt), cell(row, cols.get("order"), fmt), cell(row, cols.get("address"), fmt),
+                        cell(row, cols.get("lpn"), fmt), cell(row, cols.get("type"), fmt), cell(row, cols.get("load"), fmt), cell(row, cols.get("route"), fmt));
             }
+            rd.settleTail(false);
+            List<Block> blocks = rd.blocks;
+            List<IgnoredRow> ignored = rd.ignored;
             // Un cliente se reconoce por su RELACIÓN con los demás datos: pedido, domicilio o LPN. Un nombre suelto (el
             // chofer con una marca en «Tipo») no tiene ninguno de los que sí traen los demás clientes del archivo.
             boolean fileHasLpn = blocks.stream().anyMatch(GuideImportService::hasLpn);
@@ -645,7 +776,7 @@ public class GuideImportService {
                 return false;
             });
             ignored.sort(Comparator.comparingInt(IgnoredRow::row));
-            return new Parsed(blocks, load, route, declared, ignored);
+            return new Parsed(blocks, rd.load, rd.route, rd.declared, ignored, rd.atm);
         } catch (IOException | RuntimeException e) {
             if (e instanceof ApiException ae) throw ae;
             throw ApiException.badRequest("INVALID_FILE", "No se pudo leer el archivo. Usa el Excel del reporte de carga (.xlsx o .xls).");
@@ -765,7 +896,7 @@ public class GuideImportService {
         return String.join(" ", words(name));
     }
 
-    /** Mismas palabras en cualquier orden: "FLORES ARAUJO CLARA" = "CLARA FLORES ARAUJO". */
+    /** Mismas palabras en cualquier orden: "PEREZ LOPEZ ANA" = "ANA PEREZ LOPEZ". */
     private static String wordsKey(String name) {
         return String.join(" ", new TreeSet<>(words(name)));
     }

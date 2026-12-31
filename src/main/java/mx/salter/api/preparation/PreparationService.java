@@ -32,10 +32,12 @@ import mx.salter.api.guide.GuideImportService;
 import mx.salter.api.guide.GuideImportService.CommitGroup;
 import mx.salter.api.guide.GuideImportService.CommitItem;
 import mx.salter.api.guide.GuideImportService.CommitPackage;
+import mx.salter.api.guide.GuideImportService.IgnoredRow;
 import mx.salter.api.guide.GuideImportService.ImportGroup;
 import mx.salter.api.guide.GuideImportService.ImportPreview;
 import mx.salter.api.guide.GuideImportService.TypeCount;
 import mx.salter.api.guide.GuideService;
+import mx.salter.api.guide.ReportRows;
 import mx.salter.api.manifest.Manifest;
 import mx.salter.api.preparation.ManifestPreparation.Status;
 import mx.salter.api.preparation.PreparationDtos.CancelRequest;
@@ -135,9 +137,14 @@ public class PreparationService {
                     + pv.groups().get(0).existingFolio() + (pv.groups().size() > 1 ? " y " + (pv.groups().size() - 1) + " más" : "")
                     + "). Consúltalas en Guías o en su manifiesto.");
         }
+        List<String> messages = new ArrayList<>();
+        if (resumed) {
+            open.forEach(p -> preparations.lockById(p.getId()));
+            messages.addAll(reconcile(open, pv));
+            if (pv.declaredPackages() != null) batch.setDeclaredPackages(pv.declaredPackages());
+        }
         Map<UUID, PreparationRow> known = new HashMap<>();
         open.forEach(p -> p.getRows().forEach(r -> known.put(r.getRequestId(), r)));
-        List<String> messages = new ArrayList<>();
         Map<Long, ManifestPreparation> byRoute = new LinkedHashMap<>();
         open.forEach(p -> byRoute.put(routeId(p.getShippingRoute()), p));
         Set<ManifestPreparation> touched = new LinkedHashSet<>();
@@ -172,6 +179,126 @@ public class PreparationService {
         }
         List<ManifestPreparation> all = byRoute.values().stream().sorted((a, b) -> b.getRows().size() - a.getRows().size()).toList();
         return new ImportResult(resumed, messages, all.stream().map(PreparationService::sibling).toList(), toDto(all.get(0)));
+    }
+
+    /**
+     * Corrige lo guardado con una lectura anterior equivocada del MISMO archivo: un «cliente» que ya no aparece y cuyos LPN
+     * ahora son de otro (la firma del chofer, la segunda línea de un nombre). Sus bultos pasan al cliente correcto y se
+     * conserva lo que el usuario haya editado en él.
+     */
+    private List<String> reconcile(List<ManifestPreparation> open, ImportPreview pv) {
+        Set<UUID> current = pv.groups().stream().map(g -> UUID.fromString(g.requestId())).collect(Collectors.toSet());
+        Set<String> inFile = pv.groups().stream().flatMap(g -> g.lpns().stream()).collect(Collectors.toSet());
+        Map<UUID, PreparationRow> known = new HashMap<>();
+        List<PreparationRow> stale = new ArrayList<>();
+        Set<String> pending = new HashSet<>();
+        for (ManifestPreparation p : open) {
+            for (PreparationRow row : p.getRows()) {
+                known.put(row.getRequestId(), row);
+                Set<String> lpns = lpnsOf(row);
+                if (row.getSource() == Source.EXCEL && !current.contains(row.getRequestId()) && !lpns.isEmpty() && inFile.containsAll(lpns)) stale.add(row);
+            }
+            if (p.getIgnoredRows() != null) p.getIgnoredRows().stream().filter(IgnoredRow::reupload).forEach(x -> pending.addAll(x.lpns()));
+        }
+        List<String> messages = new ArrayList<>();
+        Set<PreparationRow> reused = new HashSet<>();
+        Map<ManifestPreparation, List<String>> changes = new LinkedHashMap<>();
+        for (ImportGroup g : pv.groups()) {
+            Set<String> lpns = new HashSet<>(g.lpns());
+            List<PreparationRow> donors = stale.stream().filter(x -> lpnsOf(x).stream().anyMatch(lpns::contains)).toList();
+            if (donors.isEmpty() && lpns.stream().noneMatch(pending::contains)) continue;
+            PreparationRow row = known.get(UUID.fromString(g.requestId()));
+            if (row == null) {
+                // El mismo cliente con el nombre o el domicilio que antes se leyó a medias.
+                Set<String> orders = Set.copyOf(g.orders());
+                row = donors.stream().filter(x -> !reused.contains(x) && x.getOrigin().orders().stream().anyMatch(orders::contains)).findFirst().orElse(null);
+            }
+            if (row == null) continue; // se agrega como cualquier cliente nuevo del archivo
+            reused.add(row);
+            int before = row.getData().pieces();
+            if (!update(row, fromGroup(g))) {
+                messages.add(g.clientName() + ": el archivo trae " + g.packages() + " piezas y la guía tiene " + before
+                        + " editadas a mano. Se conservó tu cantidad; corrígela si hace falta.");
+            }
+            changes.computeIfAbsent(row.getPreparation(), k -> new ArrayList<>())
+                    .add(g.clientName() + ": " + before + " → " + row.getData().pieces() + " piezas");
+        }
+        List<String> removed = new ArrayList<>();
+        for (PreparationRow row : stale) {
+            if (reused.contains(row)) continue;
+            ManifestPreparation p = row.getPreparation();
+            removed.add("«" + row.getData().clientName() + "»");
+            changes.computeIfAbsent(p, k -> new ArrayList<>()).add("Se quitó " + row.getData().clientName() + " (LPN " + String.join(", ", lpnsOf(row)) + ")");
+            p.getRows().remove(row);
+            renumber(p);
+        }
+        for (ManifestPreparation p : open) {
+            p.setIgnoredRows(pv.ignoredRows());
+            if (!changes.containsKey(p)) continue;
+            audit.record("PREPARATION_CORRECTED", "MANIFEST_PREPARATION", p.getId(), Map.of("number", p.number(), "changes", changes.get(p)));
+            touch(p);
+            preparations.saveAndFlush(p);
+        }
+        if (!changes.isEmpty()) {
+            messages.add(0, "Se corrigió la lectura anterior de este archivo."
+                    + (removed.isEmpty() ? "" : " " + String.join(", ", removed) + " no era un cliente: sus bultos pasaron al cliente que les corresponde."));
+        }
+        return messages;
+    }
+
+    /** Actualiza un renglón con la lectura correcta sin pisar lo editado; {@code false} si la cantidad se había cambiado a mano. */
+    private static boolean update(PreparationRow row, PreparationRow fresh) {
+        Data d = row.getData(), f = fresh.getData();
+        Origin o = row.getOrigin();
+        boolean sameItems = o == null || d.items().equals(o.types().stream().map(t -> new Item(Text.truncate(t.name(), 60), t.quantity())).toList());
+        boolean sameOrders = o == null || Text.normalize(d.orders()).equals(Text.normalize(Text.truncate(String.join(", ", o.orders()), 500)));
+        boolean sameName = Text.normalize(f.clientName()).startsWith(Text.normalize(d.clientName()));
+        boolean samePlace = d.address() == null || f.address() == null || Objects.equals(d.address().street(), f.address().street());
+        if (row.getRecipientId() == null && d.branchOfId() == null && sameName && samePlace) row.setRecipientId(fresh.getRecipientId());
+        row.setRequestId(fresh.getRequestId());
+        row.setData(new Data(sameName ? f.clientName() : d.clientName(), samePlace ? f.address() : d.address(), sameOrders ? f.orders() : d.orders(),
+                d.route() == null ? f.route() : d.route(), d.subRoute() == null ? f.subRoute() : d.subRoute(),
+                d.destinationCode() == null ? f.destinationCode() : d.destinationCode(), sameItems ? f.items() : d.items(), f.packages(), d.notes(),
+                d.allowDuplicateOrder(), d.routeChangeReason(), d.branchOfId()));
+        row.setOrigin(fresh.getOrigin());
+        return sameItems;
+    }
+
+    private static Set<String> lpnsOf(PreparationRow row) {
+        if (row.getData().packages() == null) return Set.of();
+        return row.getData().packages().stream().map(CommitPackage::lpn).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    /**
+     * Retira de las preparaciones ABIERTAS los renglones que una versión anterior tomó por clientes y son
+     * rótulos del reporte («Chofer | Embarcador», «____ | ____»). Sus LPN quedan anotados y la preparación no se puede
+     * generar hasta volver a subir el archivo, que dice de quién son. No toca guías, folios ni manifiestos.
+     */
+    @Transactional
+    public int repairMisread() {
+        int fixed = 0;
+        for (Long id : jdbc.queryForList("select id from manifest_preparations where status = 'EN_PREPARACION' order by id", Map.of(), Long.class)) {
+            ManifestPreparation p = preparations.lockById(id).orElseThrow();
+            List<PreparationRow> wrong = p.getStatus() != Status.EN_PREPARACION ? List.of() : p.getRows().stream()
+                    .filter(r -> r.getSource() == Source.EXCEL && r.getRecipientId() == null && ReportRows.isOperational(r.getData().clientName(), r.getData().orders()))
+                    .toList();
+            if (wrong.isEmpty()) continue;
+            List<IgnoredRow> ignored = new ArrayList<>(p.getIgnoredRows() == null ? List.of() : p.getIgnoredRows());
+            for (PreparationRow r : wrong) {
+                ignored.add(new IgnoredRow(0, Text.join(r.getData().clientName(), r.getData().orders()), "Firma o rótulo del reporte, no es un cliente",
+                        List.copyOf(lpnsOf(r)), !lpnsOf(r).isEmpty()));
+                p.getRows().remove(r);
+            }
+            renumber(p);
+            p.setIgnoredRows(ignored);
+            p.setVersion(p.getVersion() + 1);
+            p.setUpdatedAt(clock.instant());
+            preparations.saveAndFlush(p);
+            audit.record("PREPARATION_CORRECTED", "MANIFEST_PREPARATION", p.getId(), Map.of("number", p.number(), "automatic", true, "changes",
+                    wrong.stream().map(r -> "Se quitó " + Text.join(r.getData().clientName(), r.getData().orders()) + " (LPN " + String.join(", ", lpnsOf(r)) + ")").toList()));
+            fixed += wrong.size();
+        }
+        return fixed;
     }
 
     private ManifestPreparation newPreparation(GuideImportBatch batch, Sender sender, ShippingRoute route, ImportPreview pv) {
@@ -370,6 +497,12 @@ public class PreparationService {
             if (reason != null) p.setRouteChangeReason(reason);
             return saved(p);
         }
+        if (all) {
+            // Los avisos del archivo (y los bultos por reasignar) siguen a las guías.
+            List<IgnoredRow> notes = new ArrayList<>(target.getIgnoredRows() == null ? List.of() : target.getIgnoredRows());
+            if (p.getIgnoredRows() != null) p.getIgnoredRows().stream().filter(x -> !notes.contains(x)).forEach(notes::add);
+            target.setIgnoredRows(notes);
+        }
         if (target == null) {
             target = new ManifestPreparation();
             target.setBatch(p.getBatch());
@@ -431,6 +564,11 @@ public class PreparationService {
         if (p.getShippingRoute() == null) throw ApiException.business("ROUTE_REQUIRED", "Selecciona la ruta de embarque antes de generar las guías.");
         List<PreparationRow> rows = p.getRows().stream().filter(PreparationRow::isIncluded).toList();
         if (rows.isEmpty()) throw ApiException.business("EMPTY_PREPARATION", "No hay guías seleccionadas.");
+        long loose = p.getIgnoredRows() == null ? 0 : p.getIgnoredRows().stream().filter(IgnoredRow::reupload).mapToLong(x -> x.lpns().size()).sum();
+        if (loose > 0) {
+            throw ApiException.business("REUPLOAD_REQUIRED", "Hay " + loose + " bulto(s) sin cliente por una lectura anterior del archivo. Vuelve a subir «"
+                    + p.getBatch().getFileName() + "» para asignarlos; lo que ya editaste se conserva.");
+        }
         Map<Long, List<String>> issues = issues(p);
         List<String> problems = rows.stream().filter(r -> !issues.get(r.getId()).isEmpty())
                 .map(r -> r.getData().clientName() + ": " + String.join(" ", issues.get(r.getId()))).toList();
@@ -590,6 +728,10 @@ public class PreparationService {
             if (d.items().isEmpty()) i.add("Falta agregar los bultos.");
             else if (d.items().stream().anyMatch(x -> x.quantity() == null || x.quantity() < 1)) i.add("Falta la cantidad de un tipo de bulto.");
             if (needsDestination && d.destinationCode() == null) i.add("Falta la plaza de destino.");
+            if (r.getSource() == Source.EXCEL && r.getRecipientId() == null && Text.trimToNull(d.orders()) == null
+                    && (d.address() == null || Text.trimToNull(d.address().street()) == null)) {
+                i.add("No trae pedido ni domicilio: puede ser la segunda línea del nombre de otro cliente. Vuelve a subir el archivo para corregirlo, o elige el cliente.");
+            }
             if (generated.containsKey(r.getRequestId()) || d.allowDuplicateOrder()) continue;
             for (String o : GuideService.orderNumbers(d.orders())) {
                 if (used.containsKey(o)) i.add("El pedido " + o + " ya está en la guía " + used.get(o) + ".");
